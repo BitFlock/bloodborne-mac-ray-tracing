@@ -212,7 +212,6 @@ builds the runtime's dependencies (`runtime/deps/`), which takes about an hour o
 ## Run
 
 ```bash
-echo "ray_tracing=1" >> runtime/bbport.ini
 BB_GAME_DIR=/path/to/CUSA03173 bash runtime/run.sh
 ```
 
@@ -220,8 +219,9 @@ BB_GAME_DIR=/path/to/CUSA03173 bash runtime/run.sh
   in `runtime/bbport.ini`, apart from the bloodborne-mac app's. To play your app saves, copy the
   app's `~/Library/Application Support/bloodborne_mac/user/savedata` into `runtime/user/`. Keep
   a backup, and don't run the app and this build on the same folder at once.
-- `ray_tracing=1` (or `BB_RT=1` in the environment) switches ray tracing on at start. It also
-  turns on MetalFX and object motion for every draw, which ray tracing builds its scene from.
+- Ray tracing is on at start unless `bbport.ini` says `ray_tracing=0` (or the environment
+  `BB_RT=0`). It also turns on MetalFX and object motion for every draw, which ray tracing
+  builds its scene from.
 - **F9** switches ray tracing off and on while playing, for comparing.
 - The in-game menu (**F1**) has a **Ray tracing** switch under Graphics, applied on restart.
 - The first start after building recompiles the game's shaders, so expect stutter for the first
@@ -237,7 +237,7 @@ environment variable `BB_RT_<NAME>`. A variable already set in the environment w
 
 | `bbport.ini` | Default | What it does |
 | --- | --- | --- |
-| `ray_tracing` | 0 | Ray tracing on (1) at start |
+| `ray_tracing` | 1 | Ray tracing on at start (0: off; `BB_RT` in the environment wins) |
 | `rt_look` | 1 | The "real light" look: direct light, GI, reflections, fog and auto exposure on, the game's ambient lowered. 0: shadows only, the game's balance |
 | `rt_direct` | 1 | The game's local lights shaded as real sources with ray-traced shadows |
 | `rt_shadow_rays` | 32 | Shadow rays per pixel (at half resolution) |

@@ -3899,3 +3899,17 @@ index d941071..10b9137 100644
 +    BbRt::RtLog("Ray tracing: %s (F9)\n", paused ? "off, the game's lighting" : "on");
      std::fflush(stdout);
  }
+diff --git a/gpu/shim/bbport_settings.h b/gpu/shim/bbport_settings.h
+index 48697ce..7815937 100644
+--- a/gpu/shim/bbport_settings.h
++++ b/gpu/shim/bbport_settings.h
+@@ -113,7 +113,8 @@ struct Values {
+ #endif
+     /// bloodborne-mac-rt: ray tracing on the Metal renderer (ray_tracing=1 or BB_RT=1; Apple
+     /// Silicon). On restart: it turns object motion (all draws) and MetalFX on with it.
+-    std::atomic<bool> ray_tracing{false};
++    /// bloodborne-mac-ray-tracing: on unless the settings say ray_tracing=0 (or BB_RT=0).
++    std::atomic<bool> ray_tracing{true};
+     std::atomic<float> reactive_scale{1.0f};
+     std::atomic<float> reactive_threshold{0.2f};
+     std::atomic<float> reactive_max{0.9f};
