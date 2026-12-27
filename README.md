@@ -1,4 +1,4 @@
-# bloodborne-mac-rt
+# bloodborne-mac-ray-tracing
 
 Real-time ray tracing for [bloodborne-mac](https://github.com/bloodborne-native/bloodborne-mac),
 the native macOS port of Bloodborne, on Apple Silicon's Metal ray tracing.
@@ -129,8 +129,8 @@ the darker "real light" look.
 ## Build
 
 ```bash
-git clone https://github.com/BitFlock/bloodborne-mac-rt.git
-cd bloodborne-mac-rt
+git clone https://github.com/BitFlock/bloodborne-mac-ray-tracing.git
+cd bloodborne-mac-ray-tracing
 bash scripts/setup.sh
 ```
 

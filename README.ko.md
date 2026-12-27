@@ -1,4 +1,4 @@
-# bloodborne-mac-rt (한국어)
+# bloodborne-mac-ray-tracing (한국어)
 
 Bloodborne의 macOS 네이티브 포트인 [bloodborne-mac](https://github.com/bloodborne-native/bloodborne-mac)에
 Apple Silicon의 Metal 레이 트레이싱을 붙이는 패치입니다.
