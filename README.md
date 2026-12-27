@@ -69,6 +69,8 @@ so it can be turned off on its own.
 | `BB_RT_REFIT_STAGGER` | 1 | Spread animated models' periodic rebuilds over `BB_RT_DYN_REBUILD` frames. 0: off |
 | `BB_RT_REBUILD_BUDGET` | 1048576 | Triangles of full BLAS builds a frame; the rest wait a frame. 0: no limit |
 | `BB_RT_BLAS_MB` | 4096 | BLAS cache size (MiB); over it the least recently drawn entries go. 0: no cap |
+| `BB_RT_SHADOW_CLAMP` | 1 | Light and moon shadow history clamped to the current frame's neighbourhood: edges stay steady, moving shadows do not trail. 0: plain history |
+| `BB_RT_MOON_SEED_STATIC` | 1 | The moon's soft-shadow sample fixed per pixel instead of new each frame. 0: new each frame |
 | `BB_RT_SHADOW_GNORMAL` | 1 | Light shadows use the G-buffer normal with `BB_RT_LOOK=0` too. 0: the normal rebuilt from depth |
 | `BB_RT_PICK` | 0 | Debug: from this many seconds after a level loads, log the light shadow rays per frame (per light, per blocking object, and one pixel). 0: off, no probe code on the GPU |
 | `BB_RT_PICK_FRAMES` | 240 | Debug: frames `BB_RT_PICK` logs |
@@ -97,11 +99,13 @@ What has been taken from
     rebuild budget and a memory cap.
   - Log lines written in one piece ("Hitches").
   - Traced reflections from roughness 0.4 down, and 4 steps per fog march.
+  - A fixed moon sample per pixel (`BB_RT_MOON_SEED=static`) and a clamped shadow history. The
+    clamp is to the current frame's neighbourhood rather than the reference's per-pixel rule,
+    which smooths nothing with near point lights (every pixel fully lit or fully shadowed).
 
 **Open**
 
-- Shadows: a short clamped history and a fixed moon sample (moon flicker outdoors), and the
-  visibility of each light kept apart instead of one share per pixel.
+- Shadows: the visibility of each light kept apart instead of one share per pixel.
 - Lights: lamp lights in the flame's hue (`LAMP_HUE`), the baked ambient cut by hue
   (`AMBIENT_CUT`), glow lamps (lamps the game draws but never lights), warm fills and pulsing
   lights classed as the reference does, lights kept while off screen, and the flame-size light
