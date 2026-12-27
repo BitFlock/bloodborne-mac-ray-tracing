@@ -23,8 +23,6 @@ stays as bloodborne-runtime makes it. Its design follows
 by Joaovitor404silva (Vulkan ray tracing for the Windows port), whose first slices and alpha test
 were ported to Metal here.
 
-[한국어 설명](README.ko.md)
-
 ## This fork
 
 Fixes and additions on top of the ray tracing patch (`0001`), in one patch,
