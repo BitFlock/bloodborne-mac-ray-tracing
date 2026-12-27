@@ -79,6 +79,51 @@ The flicker and sway defaults come from bloodborne-pc-path-tracing, whose soft l
 GI hide much of them. With small light sources and `BB_RT_LOOK=0`, smaller values look better:
 `BB_RT_EMITTER_FLICKER=1 BB_RT_EMITTER_STEADY_FLICKER=0.15 BB_RT_EMITTER_SWAY=0.03 BB_RT_FIXED_SWAY=0.005`.
 
+## bloodborne-pc-path-tracing: ported, open, not portable
+
+What has been taken from
+[bloodborne-pc-path-tracing](https://github.com/Joaovitor404silva/bloodborne-pc-path-tracing)
+(names as in its `PATH_TRACING.md`).
+
+**Ported**
+
+- In kairess's patch: its slices 1 and 2 (the scene from the frame's draws, one bounce of light),
+  the cached BLAS of slice 3, light shadows from the game's light pass, and the alpha test of
+  shadow rays.
+- In this fork:
+  - `LampFloor` (dim lamps raised to lamp brightness), emitter flicker, sway, big-fire gain and
+    fire lift (`FlickerScale`, `FlameNoise`, `FlameSway`).
+  - The BLAS cache rules: the occurrence in the draw key, the refit stagger (`RefitPhase`), the
+    rebuild budget and a memory cap.
+  - Log lines written in one piece ("Hitches").
+  - Traced reflections from roughness 0.4 down, and 4 steps per fog march.
+
+**Open**
+
+- Shadows: a short clamped history and a fixed moon sample (moon flicker outdoors), and the
+  visibility of each light kept apart instead of one share per pixel.
+- Lights: lamp lights in the flame's hue (`LAMP_HUE`), the baked ambient cut by hue
+  (`AMBIENT_CUT`), glow lamps (lamps the game draws but never lights), warm fills and pulsing
+  lights classed as the reference does, lights kept while off screen, and the flame-size light
+  model.
+- Scene: static geometry kept by distance instead of for 10 s (`KEEP_DIST`), and thin cards
+  letting moonlight through (`THIN_TRANSMIT`).
+- With `BB_RT_LOOK=1`: alpha test on GI and reflection rays, sky colour by direction and fill
+  lights as sky on misses, GI dimmed by the game's fog, exposure that lifts dark geometry,
+  skipping the game's light draws, puddles and backed mirrors, a GI denoise, GI for the scaled
+  upscaler presets, a learned sky image, a second bounce, see-through glass, water sheets, the
+  moon's position from the sky, ReSTIR GI and the SHaRC radiance cache.
+
+**Not portable (no Metal equivalent)**
+
+- DLSS Ray Reconstruction (NVIDIA only).
+- Shader Execution Reordering for the GI pass (no thread reordering in Metal).
+- The partitioned TLAS (`VK_NV_partitioned_acceleration_structure`).
+- Opacity micromaps; alpha-tested triangles are tested in the ray query instead.
+
+Also left out because the reference itself measured no gain or keeps them off: ReSTIR DI, BLAS
+compaction, far and tiny instance culling, mist, and traced fog in place of the game's.
+
 ## What the ray tracing adds (kairess's patch)
 
 ![Ray tracing off and on in Forsaken Castle Cainhurst](docs/rt-off-on.jpg)
