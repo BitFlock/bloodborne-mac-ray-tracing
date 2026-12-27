@@ -33,6 +33,8 @@ changed resets `runtime/`'s sources and applies everything again.
 - Every commit made with an agent ends with the trailer
   `Co-Authored-By: Claude <noreply@anthropic.com>` (after a blank line; the author stays the
   user's git identity).
+- Commit messages say what changed and why; no status notes such as "not yet seen in game".
+- Never push (plain or forced) without the user's explicit OK for that push.
 - Every new setting goes into the README's settings table with its default.
 - Keep `README.md` short: lists of fixes and additions, and the settings table.
 
