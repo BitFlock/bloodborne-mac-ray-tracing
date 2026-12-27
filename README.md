@@ -71,6 +71,7 @@ so it can be turned off on its own.
 | `BB_RT_BLAS_MB` | 4096 | BLAS cache size (MiB); over it the least recently drawn entries go. 0: no cap |
 | `BB_RT_LAMP_HUE` | 1 | Warm lamp lights bluer than a flame take the flame's hue at the same brightness (with `BB_RT_LOOK=0`: the share the lamp floor adds). 0: the game's colour |
 | `BB_RT_AMBIENT_WARM` | 0 | Share of the warm part of the game's baked ambient kept (baked lamp glow), when above `BB_RT_AMBIENT`; the cool part keeps `BB_RT_AMBIENT`. 0: off |
+| `BB_RT_KEEP_DIST` | 40 | Static geometry out of view stays in the ray-traced scene while the camera is within this many metres of where it was drawn, however long ago. 0: 10 s (`BB_RT_KEEP`) |
 | `BB_RT_SHADOW_CLAMP` | 1 | Light and moon shadow history clamped to the current frame's neighbourhood: edges stay steady, moving shadows do not trail. 0: plain history |
 | `BB_RT_MOON_SEED_STATIC` | 1 | The moon's soft-shadow sample fixed per pixel instead of new each frame. 0: new each frame |
 | `BB_RT_SHADOW_GNORMAL` | 1 | Light shadows use the G-buffer normal with `BB_RT_LOOK=0` too. 0: the normal rebuilt from depth |
@@ -107,6 +108,7 @@ What has been taken from
   - Lamp lights in the flame's hue (`LAMP_HUE`, `TintLampLights`).
   - The baked ambient's cool part split from its warm part (`CutAmbient`), as
     `BB_RT_AMBIENT_WARM`.
+  - Static geometry kept by distance instead of for 10 s (`KEEP_DIST`, `KEEP_UNUSED`).
 
 **Open**
 
@@ -114,8 +116,7 @@ What has been taken from
 - Lights: glow lamps (lamps the game draws but never lights), warm fills and pulsing
   lights classed as the reference does, lights kept while off screen, and the flame-size light
   model.
-- Scene: static geometry kept by distance instead of for 10 s (`KEEP_DIST`), and thin cards
-  letting moonlight through (`THIN_TRANSMIT`).
+- Scene: thin cards letting moonlight through (`THIN_TRANSMIT`).
 - With `BB_RT_LOOK=1`: alpha test on GI and reflection rays, sky colour by direction and fill
   lights as sky on misses, GI dimmed by the game's fog, exposure that lifts dark geometry,
   skipping the game's light draws, puddles and backed mirrors, a GI denoise, GI for the scaled
@@ -244,7 +245,8 @@ rasterizer. Search the patch for `BB_RT_`.
 ## Known limits
 
 - **What the scene holds:** the ray-traced scene is the frame's own draws, plus static
-  geometry kept for 10 s after it leaves the screen. A shadow or bounce from something the game
+  geometry drawn within 40 m of the camera's current position (`BB_RT_KEEP_DIST`), up to the
+  BLAS memory cap. A shadow or bounce from something the game
   never drew (a roof far behind the camera) is missing.
 - **Rare GPU hang:** a GPU hang was seen twice in a menu that renders a small character
   preview. It has not been reproduced.
