@@ -5,8 +5,8 @@ Notes for coding agents working on this repository. Read this before changing a 
 ## What this repository is
 
 A patch series for [bloodborne-runtime](https://github.com/bloodborne-native/bloodborne-runtime)
-at commit `c61d264` (the runtime bloodborne-mac v0.10.3 ships). Nothing here is runnable on its
-own: `scripts/setup.sh` clones the runtime into `runtime/` (git-ignored), applies every patch in
+at commit `c61d264` (the runtime bloodborne-mac v0.10.3 ships), released as a ready app
+(`scripts/package.sh`, see Releases). `scripts/setup.sh` clones the runtime into `runtime/` (git-ignored), applies every patch in
 `patches/` in order and runs the runtime's `build.sh`. It records applied patches with their
 checksum in `runtime/.git/bb-mac-rt-patches`: a second run applies only new ones, and a patch that
 changed resets `runtime/`'s sources and applies everything again.
@@ -62,12 +62,35 @@ Build and install from the repository root. `scripts/setup.sh` sees the changed 
 `deps/` and `bbport.ini` stay).
 
 ```bash
-scripts/setup.sh
-cp runtime/out/gpu/libbbgpu.dylib /Applications/Bloodborne-RT.app/Contents/Frameworks/
-codesign --force --deep --sign - /Applications/Bloodborne-RT.app
+bash scripts/setup.sh
+bash scripts/package.sh rt0 --no-build        # the app as released, in dist/work/
+ditto "dist/work/Bloodborne RT.app" "/Applications/Bloodborne RT.app"
 ```
 
+Install the packaged app, not a bare copy of `libbbgpu.dylib`: the build's `bb-probe` and
+`libbbgpu.dylib` carry rpaths into `runtime/`, so a copied file loaded the build folder's library
+instead of the app's. `package.sh` sets the rpaths as in the official app. Check `pgrep -x
+bb-probe` first: the game must not be running.
+
+A scratch clone holds one commit per step (`base`, then the work): the fork patch is
+`git diff <base>`, so check `git log` for where `base` is before writing it (`HEAD~N` moves with
+every commit).
+
 The user's shell is fish: commands for the user to run go in fish syntax.
+
+## Releases
+
+- A release is `dist/Bloodborne-RT-v<app version>-rt<n>-macos-arm64.zip` from
+  `bash scripts/package.sh rt<n>`: bloodborne-mac's own app of that version (downloaded, checked
+  by the SHA-256 in the script) with this repository's `bb-probe` and `libbbgpu.dylib`, named
+  Bloodborne RT, with bloodborne-mac's bundle identifier (settings and saves shared with the
+  official app). Every other file stays the official download's.
+- Tag `v<app version>-rt<n>` on the commit it was built from, and upload the zip and
+  `SHA256SUMS.txt` to the GitHub release. Creating a tag or a release needs the user's OK, as a
+  push does. Test the packaged app in game before.
+- A new bloodborne-mac version: move the patches to its runtime commit first (`setup.sh`'s
+  `RUNTIME_COMMIT`), then `package.sh`'s `APP_VERSION` and `APP_ZIP_SHA256` (GitHub lists the
+  asset's digest), and start again at `rt1`.
 
 ## How the ray tracing is structured (`bbnr_rt.mm`)
 
