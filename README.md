@@ -1,33 +1,21 @@
 # bloodborne-mac-ray-tracing
 
-Real-time ray tracing for [bloodborne-mac](https://github.com/bloodborne-native/bloodborne-mac),
-the native macOS port of Bloodborne, on Apple Silicon's Metal ray tracing.
-
-![Ray tracing off and on in Forsaken Castle Cainhurst](docs/rt-off-on.jpg)
-
-*A hall of Forsaken Castle Cainhurst, same camera, ray tracing off (left) and on (right). With it on, the moonlight
-through the window lights the hunter, shafts of light hang in the air, and the window's frame
-throws its shadow on the floor.*
-
-**Video:** [Bloodborne Real-Time Ray Tracing + DLSS 5 Neural Rendering (Mac Studio M5 Max)](https://www.youtube.com/watch?v=sspk2KfWaSQ)
-compares the original, ray tracing, and ray tracing with neural rendering at several places. The
-neural rendering in it is offline post-processing with
-[MLX-DLSS](https://github.com/iamwavecut/MLX-DLSS) and is not part of this patch.
-
-This repository is a patch, not a port. It changes the renderer of
-[bloodborne-runtime](https://github.com/bloodborne-native/bloodborne-runtime) (the runtime that
-bloodborne-mac v0.10.3 ships, commit `c61d264`), and you build the patched runtime yourself
-from source. Everything else (the game's loading, the save format, the launcher's settings)
-stays as bloodborne-runtime makes it. Its design follows
+A fork of [kairess/bloodborne-mac-rt](https://github.com/kairess/bloodborne-mac-rt), the real-time
+ray tracing patch for [bloodborne-mac](https://github.com/bloodborne-native/bloodborne-mac) (the
+native macOS port of Bloodborne) on Apple Silicon's Metal ray tracing. This fork fixes its hangs
+and blinking shadows, makes it faster where many characters or lights are on screen, and adds the
+lamp and flame lighting of
 [bloodborne-pc-path-tracing](https://github.com/Joaovitor404silva/bloodborne-pc-path-tracing)
-by Joaovitor404silva (Vulkan ray tracing for the Windows port), whose first slices and alpha test
-were ported to Metal here.
+(dim lamps as real light sources, flickering and swaying flames).
+
+It is a patch, not a port: it changes the renderer of
+[bloodborne-runtime](https://github.com/bloodborne-native/bloodborne-runtime) (the runtime that
+bloodborne-mac v0.10.3 ships, commit `c61d264`), and you build the patched runtime yourself from
+source. `patches/0001-metal-ray-tracing.patch` is kairess's ray tracing, unchanged;
+`patches/0002-fork.patch` is everything this fork adds. Each addition has its own setting below,
+so it can be turned off on its own.
 
 ## This fork
-
-Fixes and additions on top of the ray tracing patch (`0001`), in one patch,
-`0002-fork.patch`. Each addition has its own setting below, so it can be turned off on its own.
-`scripts/setup.sh` applies both patches.
 
 **Fixes**
 
@@ -91,9 +79,24 @@ The flicker and sway defaults come from bloodborne-pc-path-tracing, whose soft l
 GI hide much of them. With small light sources and `BB_RT_LOOK=0`, smaller values look better:
 `BB_RT_EMITTER_FLICKER=1 BB_RT_EMITTER_STEADY_FLICKER=0.15 BB_RT_EMITTER_SWAY=0.03 BB_RT_FIXED_SWAY=0.005`.
 
-## What it adds
+## What the ray tracing adds (kairess's patch)
 
-All of it runs inside the frame, before MetalFX, at 60 FPS on an M5 Max at 1080p.
+![Ray tracing off and on in Forsaken Castle Cainhurst](docs/rt-off-on.jpg)
+
+*A hall of Forsaken Castle Cainhurst, same camera, ray tracing off (left) and on (right), from the
+upstream project. With it on, the moonlight through the window lights the hunter, shafts of light
+hang in the air, and the window's frame throws its shadow on the floor.*
+
+**Video** (upstream): [Bloodborne Real-Time Ray Tracing + DLSS 5 Neural Rendering (Mac Studio M5 Max)](https://www.youtube.com/watch?v=sspk2KfWaSQ)
+compares the original, ray tracing, and ray tracing with neural rendering at several places. The
+neural rendering in it is offline post-processing with
+[MLX-DLSS](https://github.com/iamwavecut/MLX-DLSS) and is not part of this patch.
+
+Its design follows bloodborne-pc-path-tracing by Joaovitor404silva (Vulkan ray tracing for the
+Windows port), whose first slices and alpha test were ported to Metal. Everything else (the game's
+loading, the save format, the launcher's settings) stays as bloodborne-runtime makes it. All of
+it runs inside the frame, before MetalFX, at 60 FPS on an M5 Max at 1080p (upstream's
+measurement).
 
 - **Shadows from the game's own lights.** The game's local lights are read from its light pass:
   candles, lanterns, street lamps, fires and the pyre. Each one gets ray-traced soft shadows, with
@@ -115,7 +118,8 @@ the darker "real light" look.
 
 ## Requirements
 
-- A Mac with Apple Silicon and macOS 15 or newer. It has been tested on an M5 Max only.
+- A Mac with Apple Silicon and macOS 15 or newer. Tested on an M5 Max (upstream) and an M4 Max
+  (this fork).
   Hardware ray tracing starts with M3. On M1 and M2, Metal runs rays on the shader cores, so
   expect a much lower frame rate (untested).
 - Your own dump of Bloodborne (CUSA03173) with update 1.09, prepared as in bloodborne-mac's
@@ -208,6 +212,8 @@ settings go through the runtime's own `bbport.ini` and menu.
 
 ## Credits
 
+- [bloodborne-mac-rt](https://github.com/kairess/bloodborne-mac-rt) by kairess: the Metal ray
+  tracing patch this fork is built on (`patches/0001-metal-ray-tracing.patch`).
 - [bloodborne-runtime](https://github.com/bloodborne-native/bloodborne-runtime),
   [bloodborne-mac](https://github.com/bloodborne-native/bloodborne-mac) and
   [bloodborne-launcher](https://github.com/bloodborne-native/bloodborne-launcher) by
