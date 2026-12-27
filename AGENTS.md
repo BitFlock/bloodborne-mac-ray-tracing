@@ -116,8 +116,9 @@ The user's shell is fish: commands for the user to run go in fish syntax.
   keys from `bbport.ini`.
 - `BB_RT_LIGHT_DUMP=<s> BB_RT_LIGHT_DUMP_GAP=<s> BB_RT_LIGHT_DUMP_COUNT=<n>
   BB_RT_LIGHT_DUMP_NEAR=<m>` lists the lights near the **camera** (it hangs behind the hunter:
-  use 10 m, not 4), from `<s>` seconds after a level loads. World coordinates are not stable
-  across loads, so positions cannot identify a lamp between sessions.
+  use 10 m, not 4), from `<s>` seconds after a level loads. World coordinates are the game's
+  own and the same in every session and load: a position identifies a lamp across sessions
+  (bloodborne_path_tracing's `rt_lamp_marks.txt` keys lamps the same way).
 - `BB_RT_DEBUG=7` draws a disc at every light, `6` the visible share, `14` local lights, `18`
   light classes.
 - Shadows that blink or vanish: `BB_RT_PICK=<s>` logs, per frame, each light's
