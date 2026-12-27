@@ -30,6 +30,9 @@ changed resets `runtime/`'s sources and applies everything again.
   `fix(rt): …`, `perf(rt): …`, `fix(upscaler): …`, `build(setup): …`, `docs(readme): …`. The body
   says what was wrong or what changed, in a few sentences, with numbers when measured. Say only
   what was shown: a change that fixed a measured cause of unproven visible effect says so.
+- Every commit made with an agent ends with the trailer
+  `Co-Authored-By: Claude <noreply@anthropic.com>` (after a blank line; the author stays the
+  user's git identity).
 - Every new setting goes into the README's settings table with its default.
 - Keep `README.md` short: lists of fixes and additions, and the settings table.
 

@@ -222,7 +222,6 @@ settings go through the runtime's own `bbport.ini` and menu.
 - [bloodborne-pc-path-tracing](https://github.com/Joaovitor404silva/bloodborne-pc-path-tracing)
   by Joaovitor404silva: the path tracing design and look guide this follows, its slices 1 and 2,
   and its alpha test, ported to Metal.
-- Written with Claude (Anthropic).
 
 ## License
 
