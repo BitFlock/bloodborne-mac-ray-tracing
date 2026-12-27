@@ -27,8 +27,9 @@ were ported to Metal here.
 
 ## This fork
 
-Fixes and additions on top of the ray tracing patch (`0001`), as patches `0002` to `0022`.
-`scripts/setup.sh` applies all of them.
+Fixes and additions on top of the ray tracing patch (`0001`), in one patch,
+`0002-fork.patch`. Each addition has its own setting below, so it can be turned off on its own.
+`scripts/setup.sh` applies both patches.
 
 **Fixes**
 
@@ -134,8 +135,9 @@ bash scripts/setup.sh
 ```
 
 `scripts/setup.sh` clones bloodborne-runtime into `runtime/` at `c61d264`, applies the patches in
-`patches/` in order and runs the runtime's `build.sh`. Run it again after pulling new patches: it
-applies only the ones not applied yet. The first build also
+`patches/` in order and runs the runtime's `build.sh`. Run it again after pulling: it applies only
+what is new, and if a patch changed it puts `runtime/`'s sources back and applies the patches
+again (the build output and dependencies stay). The first build also
 builds the runtime's dependencies (`runtime/deps/`), which takes about an hour on smaller Macs.
 
 ## Run

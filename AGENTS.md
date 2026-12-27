@@ -7,12 +7,13 @@ Notes for coding agents working on this repository. Read this before changing a 
 A patch series for [bloodborne-runtime](https://github.com/bloodborne-native/bloodborne-runtime)
 at commit `c61d264` (the runtime bloodborne-mac v0.10.3 ships). Nothing here is runnable on its
 own: `scripts/setup.sh` clones the runtime into `runtime/` (git-ignored), applies every patch in
-`patches/` in order and runs the runtime's `build.sh`. It records applied patches in
-`runtime/.git/bb-mac-rt-patches`, so a second run applies only new ones.
+`patches/` in order and runs the runtime's `build.sh`. It records applied patches with their
+checksum in `runtime/.git/bb-mac-rt-patches`: a second run applies only new ones, and a patch that
+changed resets `runtime/`'s sources and applies everything again.
 
 - `0001-metal-ray-tracing.patch` is the upstream ray tracing patch (kairess). It adds most of the
-  code, mainly `gpu/shim/bbnr_rt.mm`.
-- `0002`–`0017` are this fork's fixes and additions. They touch only five files:
+  code, mainly `gpu/shim/bbnr_rt.mm`. It is never edited.
+- `0002-fork.patch` is all of this fork's fixes and additions. It touches only five files:
   `gpu/shim/bbnr_rt.mm`, `gpu/shim/bbnr_rt.h`,
   `gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp`,
   `gpu/shadps4/video_core/renderer_metal/mtl_vk_layer.mm`,
@@ -22,39 +23,38 @@ own: `scripts/setup.sh` clones the runtime into `runtime/` (git-ignored), applie
 
 ## Conventions
 
-- Patch numbers have no gaps and give the apply order. A new patch takes the next number. A
-  patch that is no longer wanted is removed and the later ones are renumbered.
-- One patch per topic (changes tested together go together, e.g. the BLAS cache rules ported from
-  bloodborne-pc-path-tracing), each behaviour behind its own `BB_RT_*` switch so it can be turned
-  off without dropping the patch. A patch still unreleased may be amended while its topic is
-  open.
-- One commit per patch, with Conventional Commits: `feat(rt): …`, `fix(rt): …`,
-  `perf(rt): …`, `fix(upscaler): …`, `build(setup): …`, `docs(readme): …`. The body says what
-  was wrong or what the patch adds, in a few sentences.
+- Two patches only: kairess's `0001` and this fork's `0002-fork.patch`. Every change goes into
+  `0002-fork.patch`; each behaviour sits behind its own `BB_RT_*` switch, so it can be turned off
+  without removing code. The git history of `patches/0002-fork.patch` is the record of changes.
+- One commit per change (a fix, a feature or a port), with Conventional Commits: `feat(rt): …`,
+  `fix(rt): …`, `perf(rt): …`, `fix(upscaler): …`, `build(setup): …`, `docs(readme): …`. The body
+  says what was wrong or what changed, in a few sentences, with numbers when measured. Say only
+  what was shown: a change that fixed a measured cause of unproven visible effect says so.
 - Every new setting goes into the README's settings table with its default.
 - Keep `README.md` short: lists of fixes and additions, and the settings table.
 
 ## Making or changing a patch
 
-Write patches in a scratch clone, so `runtime/` stays exactly the applied series:
+Change the fork patch in a scratch clone, with `0001` as the base:
 
 ```bash
 REPO=$PWD                                 # this repository
 git clone -q --shared runtime "$TMPDIR/rt"
 cd "$TMPDIR/rt" && git checkout -q c61d264
-for p in "$REPO"/patches/*.patch; do git apply "$p" || echo "FAIL $p"; done
-git add -A && git commit -qm series      # the base for a new patch
+git apply "$REPO"/patches/0001-metal-ray-tracing.patch
+git add -A && git commit -qm base        # the fork patch is the diff against this
+git apply "$REPO"/patches/0002-fork.patch
 # edit, then:
-git diff > "$REPO"/patches/00NN-name.patch
+git diff > "$REPO"/patches/0002-fork.patch
 ```
 
-To change an existing patch in the middle of the series, apply the patches before it, commit,
-apply it, edit, take the diff, then check that every later patch still applies on top.
+The Metal kernels are a source string compiled when the game starts, so the build does not check
+them. Compile the `kSource` string with `MTLDevice newLibraryWithSource` (a few lines of
+Objective-C) before installing.
 
-Build and install from the repository root. `scripts/setup.sh` applies new patches to
-`runtime/` and builds. After a patch earlier in the series changed, reset `runtime/` first
-(`git -C runtime checkout -- . && git -C runtime clean -fd && rm runtime/.git/bb-mac-rt-patches`;
-ignored files such as the build output and `bbport.ini` stay).
+Build and install from the repository root. `scripts/setup.sh` sees the changed patch, resets
+`runtime/`'s sources, applies both patches and builds (ignored files such as the build output,
+`deps/` and `bbport.ini` stay).
 
 ```bash
 scripts/setup.sh
@@ -115,7 +115,7 @@ The user's shell is fish: commands for the user to run go in fish syntax.
   across loads, so positions cannot identify a lamp between sessions.
 - `BB_RT_DEBUG=7` draws a disc at every light, `6` the visible share, `14` local lights, `18`
   light classes.
-- Shadows that blink or vanish: `BB_RT_PICK=<s>` (patch `0021`) logs, per frame, each light's
+- Shadows that blink or vanish: `BB_RT_PICK=<s>` logs, per frame, each light's
   pixels reached, traced, blocked and untraced, the objects whose blocked rays jumped (with
   their kind, BLAS frame and ray mask, or "NOT in this frame's TLAS"), and one pixel's rays (the
   first found flipping on the same surface, or `BB_RT_PICK_PX=x,y`). The user need not aim:

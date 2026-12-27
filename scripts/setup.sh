@@ -18,19 +18,37 @@ if [[ $(git rev-parse HEAD) != "$RUNTIME_COMMIT" ]]; then
     git checkout -q "$RUNTIME_COMMIT"
     git submodule update --init --recursive
 fi
-# Every patch in patches/, in order. The ones applied are listed in runtime/.git/bb-mac-rt-patches,
-# so running this again applies only new ones.
+# Every patch in patches/, in order. The ones applied are listed in runtime/.git/bb-mac-rt-patches
+# with their checksum, so running this again applies only new ones. A patch that changed since it
+# was applied puts runtime/'s sources back to $RUNTIME_COMMIT (git-ignored files such as the build
+# output, deps/ and bbport.ini stay) and every patch is applied again.
 APPLIED=$(git rev-parse --git-dir)/bb-mac-rt-patches
+sum() { shasum -a 256 "$1" | cut -d' ' -f1; }
 for PATCH in "$PATCHES"/[0-9][0-9][0-9][0-9]-*.patch; do
     NAME=$(basename "$PATCH")
-    if grep -qxF "$NAME" "$APPLIED" 2>/dev/null; then
+    if grep -q "^$NAME " "$APPLIED" 2>/dev/null && ! grep -qxF "$NAME $(sum "$PATCH")" "$APPLIED"; then
+        echo "$NAME changed since it was applied: resetting runtime/'s sources"
+        git checkout -q -- . && git clean -qfd
+        rm -f "$APPLIED"
+        break
+    fi
+done
+for PATCH in "$PATCHES"/[0-9][0-9][0-9][0-9]-*.patch; do
+    NAME=$(basename "$PATCH")
+    SUM=$(sum "$PATCH")
+    if grep -qxF "$NAME $SUM" "$APPLIED" 2>/dev/null; then
         echo "already applied $NAME"
+    elif grep -qxF "$NAME" "$APPLIED" 2>/dev/null; then
+        # Recorded by an older setup.sh, by name only: taken as this version.
+        echo "$NAME $SUM" >> "$APPLIED" && echo "already applied $NAME"
     elif git apply --check "$PATCH" 2>/dev/null; then
-        git apply "$PATCH" && echo "$NAME" >> "$APPLIED" && echo "applied $NAME"
+        git apply "$PATCH" && echo "$NAME $SUM" >> "$APPLIED" && echo "applied $NAME"
     elif git apply --reverse --check "$PATCH" 2>/dev/null; then
-        echo "$NAME" >> "$APPLIED" && echo "already applied $NAME"
+        echo "$NAME $SUM" >> "$APPLIED" && echo "already applied $NAME"
     else
-        echo "cannot apply $NAME (runtime/ has other changes?)" >&2; exit 1
+        echo "cannot apply $NAME: runtime/ has other changes. Reset its sources" \
+             "(git -C runtime checkout -- . && git -C runtime clean -fd) and run this again." >&2
+        exit 1
     fi
 done
 for bash in /opt/homebrew/bin/bash /usr/local/bin/bash bash; do

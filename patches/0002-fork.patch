@@ -1,0 +1,2818 @@
+diff --git a/gpu/shadps4/video_core/renderer_metal/mtl_vk_layer.mm b/gpu/shadps4/video_core/renderer_metal/mtl_vk_layer.mm
+index abfa3ff..831fff0 100644
+--- a/gpu/shadps4/video_core/renderer_metal/mtl_vk_layer.mm
++++ b/gpu/shadps4/video_core/renderer_metal/mtl_vk_layer.mm
+@@ -1246,7 +1246,18 @@ void SetDevice(void* device, void* vkqueue) {
+     const VkDevice vk_device = static_cast<VkDevice>(device);
+     if (NativeBoot()) {
+         id<MTLDevice> metal = MTLCreateSystemDefaultDevice();
+-        queue = [metal newCommandQueue];
++        // Metal's default queue holds 64 command buffers made and not yet done; the 65th waits for
++        // one to finish. The frame's segments (up to 64 a submission) and the ray tracing patch's
++        // light runs (a command buffer each at their start and end) are all made before the
++        // submission commits them, so a frame with many light runs waited on itself forever.
++        // BB_METAL_QUEUE_DEPTH: the limit (default 1024).
++        static const unsigned depth = [] {
++            const char* e = std::getenv("BB_METAL_QUEUE_DEPTH");
++            const long v = e && *e ? std::strtol(e, nullptr, 10) : 1024;
++            return unsigned(v < 64 ? 64 : v > 8192 ? 8192 : v);
++        }();
++        queue = [metal newCommandQueueWithMaxCommandBufferCount:depth];
++        std::printf("Metal backend: command queue holds %u command buffers (BB_METAL_QUEUE_DEPTH)\n", depth);
+         if (!queue) {
+             std::printf("Metal backend: failed to make a Metal command queue\n");
+             frame_enabled = false;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 95f1cf0..b5626ad 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -3921,6 +3921,10 @@ void Rasterizer::RtLightsBeforeDraw(const GraphicsPipeline* pipeline) {
+     if ((!shader && !directional) || !target || !cb_descs[1].first || !db_desc.first) return;
+     if (!rt_lights_open) {
+         if (!BbRt::Ready(MetalLayer::MtlDevice())) return;
++        // Not hooked (BB_RT_SHADOWS=0): no command buffer of its own for each light draw. Each one
++        // took a Metal command buffer that the queue counts until it is done, and the 64th waited
++        // for the queue forever: the frame never went out.
++        if (!BbRt::LightsWanted()) return;
+         const auto texture = [this](VideoCore::ImageId id) {
+             auto& image = texture_cache.GetImage(id);
+             runtime.ResolvePendingClear(&image, Runtime::ClearResolveReason::Copy);
+@@ -4829,6 +4833,18 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
+             ++proxy_samples;
+             continue;
+         }
++#if BB_METAL_BACKEND
++        // bloodborne-mac-rt: the textures ray tracing reads, as BindTextures notes them (a set holds
++        // one binding per image): without this, a draw bound from its memoized set had no alpha
++        // texture that frame, its rays lost the alpha test (mask 2, out of the light shadows) and
++        // its shadow blinked; the light shaders' normal and moon mask went missing the same way.
++        if (stage.sw_stage == Shader::SwStage::Fragment) {
++            if (s32(i) == stage.rt_alpha_image) rt_alpha_image_id = entry.id;
++            if (s32(i) == stage.rt_albedo_image) rt_albedo_image_id = entry.id;
++            if (rt_dir_sets >= 0 && i == 4 && stage.pgm_hash == rt_light_ps) rt_moon_mask_id = entry.id;
++            if (rt_light_shader && i < 8 && stage.pgm_hash == rt_light_ps) rt_light_img_id[i] = entry.id;
++        }
++#endif
+         barrier |= runtime.Transit(&image, ImageAccess::Sampled, entry.range);
+         image_infos.push_back({.view = entry.view, .layout = runtime.BindingLayout(image)});
+     }
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_temporal_upscaler.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_temporal_upscaler.cpp
+index 6542cc9..960866c 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_temporal_upscaler.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_temporal_upscaler.cpp
+@@ -1232,6 +1232,20 @@ void TemporalUpscaler::Run() {
+     }
+     auto& color = texture_cache.GetImage(scene_color);
+     auto& depth = texture_cache.GetImage(camera_motion.Depth());
++    // The merge below (and the ray tracer before the upscaler) write the scene color as a
++    // storage image. With lazy usages (BB_LAZY_TEXTURE_USAGE) its backing is made without
++    // storage until a storage view asks for it, and nothing here asked: on Metal its texture had
++    // no ShaderWrite usage (0x5), and the writes came out NaN in every pixel (M4 Max, macOS
++    // 27.3; a black picture at Native AA). Upgrade it once, as a storage view would.
++    if (color.allowed_storage &&
++        !VideoCore::Backend::Has(color.backing->desc.usage, VideoCore::Backend::ImageUse::Storage)) {
++        runtime.UpgradeUsage(&color);
++        static int told = 0;
++        if (told++ < 4) {
++            std::printf("Upscaler: scene color %ux%u given storage usage (lazy usages: it had none)\n",
++                        color.info.size.width, color.info.size.height);
++        }
++    }
+     const u32 ow = color.info.size.width, oh = color.info.size.height;
+     const bool reduced = ReducedScene(color) && scene_targets.EligibleScene(depth);
+     const u32 w = reduced ? scene_targets.Size().width : ow;
+diff --git a/gpu/shim/bbnr_rt.h b/gpu/shim/bbnr_rt.h
+index 4e0c546..6a2c08b 100644
+--- a/gpu/shim/bbnr_rt.h
++++ b/gpu/shim/bbnr_rt.h
+@@ -47,6 +47,8 @@ bool Requested();
+ /// Requested, and the kernels compiled on this device (first call compiles; `device` an
+ /// id<MTLDevice>). False with the reason printed once.
+ bool Ready(void* device);
++/// Whether the light pass is hooked at all (ready and BB_RT_SHADOWS on): BeginLights would accept a run.
++bool LightsWanted();
+ 
+ /// One G-buffer draw whose clip positions object motion stored this frame: position of index
+ /// `i` of instance `k` at positions[store + i + slot_bias + k * vertices].
+diff --git a/gpu/shim/bbnr_rt.mm b/gpu/shim/bbnr_rt.mm
+index d941071..fae30d5 100644
+--- a/gpu/shim/bbnr_rt.mm
++++ b/gpu/shim/bbnr_rt.mm
+@@ -10,6 +10,7 @@
+ #include <atomic>
+ #include <chrono>
+ #include <cmath>
++#include <cstdarg>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -34,6 +35,27 @@
+ 
+ namespace BbRt {
+ 
++// Every ray tracing log line is formatted first and written with one fwrite: stdout is unbuffered
++// (src/probe.c), so std::printf wrote each character on its own, and the 300-frame block took
++// up to ~1 s behind a pipe (bloodborne-pc-path-tracing's "Hitches": 995 ms -> ~1 ms).
++__attribute__((format(printf, 1, 2))) void RtLog(const char* format, ...) {
++    char stack[2048];
++    va_list args;
++    va_start(args, format);
++    const int n = std::vsnprintf(stack, sizeof(stack), format, args);
++    va_end(args);
++    if (n < 0) return;
++    if (size_t(n) < sizeof(stack)) {
++        std::fwrite(stack, 1, size_t(n), stdout);
++        return;
++    }
++    std::vector<char> heap(size_t(n) + 1);
++    va_start(args, format);
++    std::vsnprintf(heap.data(), heap.size(), format, args);
++    va_end(args);
++    std::fwrite(heap.data(), 1, size_t(n), stdout);
++}
++
+ namespace {
+ 
+ const char* const kSource = R"MSL(
+@@ -95,6 +117,17 @@ static float3 moon_world(float3 dw, float sin_min, float azim = 0.0f) {
+     return float3(h.x * c, sin_min, h.y * c) * len;
+ }
+ 
++// BB_RT_DYN_NEAR / BB_RT_DYN_FAR: one view position per skinned draw, read back by the CPU a
++// few frames later for the draw's distance from the camera.
++kernel void rt_dynprobe(device const float4* view [[buffer(0)]],
++                        device const uint* index [[buffer(1)]],
++                        device float4* out [[buffer(2)]],
++                        constant uint& n [[buffer(3)]],
++                        uint i [[thread_position_in_grid]]) {
++    if (i >= n) return;
++    out[i] = view[index[i]];
++}
++
+ // The G-buffer draws' clip positions (object motion) into the frame's view space, as
+ // bloodborne-pc-path-tracing's ClipToView: (x / xs, y / ys, w).
+ kernel void rt_convert(device const float4* clip [[buffer(0)]],
+@@ -427,6 +460,101 @@ static bool blocked_ray(ray r, instance_acceleration_structure accel, device con
+     return q.get_committed_intersection_type() != intersection_type::none;
+ }
+ 
++// BB_RT_PICK: blocked_ray at one pixel, recorded. o[0] blocked, o[1] the committed instance (-1),
++// o[2] its distance, o[3] alpha-tested candidates sampled, o[4] of them rejected (alpha < 0.5),
++// o[5] the first rejected instance (-1), o[6] the nearest instance of any mask, opaque (-1),
++// o[7] its distance, o[8] candidates seen.
++static bool pick_ray(ray r, instance_acceleration_structure accel, device const InstRec* recs,
++                     device const TexSlot* texs, uint alpha_max, device float* o) {
++    intersection_params prm;
++    prm.assume_geometry_type(geometry_type::triangle);
++    prm.accept_any_intersection(false);
++    intersection_query<triangle_data, instancing> q(r, accel, 1u, prm);
++    uint alpha_tests = 0u, rejected = 0u, seen = 0u;
++    float first_rejected = -1.0f;
++    while (q.next()) {
++        ++seen;
++        const uint inst = q.get_candidate_instance_id();
++        bool solid = true;
++        if ((recs[inst].flags & 1u) != 0) {
++            if (alpha_max != 0u && ++alpha_tests > alpha_max) {
++                q.commit_triangle_intersection();
++                continue;
++            }
++            const uint prim = q.get_candidate_primitive_id();
++            const float2 b = q.get_candidate_triangle_barycentric_coord();
++            device const uint* c = recs[inst].uvs + prim * 4;
++            const float2 uv = float2(as_type<half2>(c[0])) * (1.0f - b.x - b.y) +
++                              float2(as_type<half2>(c[1])) * b.x + float2(as_type<half2>(c[2])) * b.y;
++            const float4 v = texs[recs[inst].tex].t.sample(alpha_sampler, uv, level(0));
++            solid = v[(recs[inst].flags >> 1) & 3u] >= 0.5f;
++            if (alpha_max == 0u) ++alpha_tests;
++            if (!solid) {
++                ++rejected;
++                if (first_rejected < 0.0f) first_rejected = float(inst);
++            }
++        }
++        if (solid) q.commit_triangle_intersection();
++    }
++    const bool hit = q.get_committed_intersection_type() != intersection_type::none;
++    o[0] = hit ? 1.0f : 0.0f;
++    o[1] = hit ? float(q.get_committed_instance_id()) : -1.0f;
++    o[2] = hit ? q.get_committed_distance() : -1.0f;
++    o[3] = float(alpha_tests);
++    o[4] = float(rejected);
++    o[5] = first_rejected;
++    o[8] = float(seen);
++    intersector<triangle_data, instancing> any;
++    any.assume_geometry_type(geometry_type::triangle);
++    any.force_opacity(forced_opacity::opaque);
++    any.accept_any_intersection(false);
++    const auto h = any.intersect(r, accel, 0xFFu);
++    const bool hit2 = h.type == intersection_type::triangle;
++    o[6] = hit2 ? float(h.instance_id) : -1.0f;
++    o[7] = hit2 ? h.distance : -1.0f;
++    return hit;
++}
++
++// BB_RT_PICK: rt_shadow is specialized with this true only when picking, so without it the GPU runs
++// no probe code (nor allocates its registers). Undefined (other pipelines): false.
++constant bool kPickIn [[function_constant(0)]];
++constant bool kPick = is_function_constant_defined(kPickIn) && kPickIn;
++
++// BB_RT_PICK: blocked_ray, also telling the blocking instance (-1: none).
++static int blocked_inst(ray r, instance_acceleration_structure accel, device const InstRec* recs,
++                        device const TexSlot* texs, uint alpha_max) {
++    intersection_params prm;
++    prm.assume_geometry_type(geometry_type::triangle);
++    prm.accept_any_intersection(true);
++    intersection_query<triangle_data, instancing> q(r, accel, 1u, prm);
++    uint alpha_tests = 0u;
++    while (q.next()) {
++        const uint inst = q.get_candidate_instance_id();
++        bool solid = true;
++        if ((recs[inst].flags & 1u) != 0) {
++            if (alpha_max != 0u && ++alpha_tests > alpha_max) {
++                q.commit_triangle_intersection();
++                break;
++            }
++            const uint prim = q.get_candidate_primitive_id();
++            const float2 b = q.get_candidate_triangle_barycentric_coord();
++            device const uint* c = recs[inst].uvs + prim * 4;
++            const float2 uv = float2(as_type<half2>(c[0])) * (1.0f - b.x - b.y) +
++                              float2(as_type<half2>(c[1])) * b.x + float2(as_type<half2>(c[2])) * b.y;
++            const float4 v = texs[recs[inst].tex].t.sample(alpha_sampler, uv, level(0));
++            solid = v[(recs[inst].flags >> 1) & 3u] >= 0.5f;
++        }
++        if (solid) q.commit_triangle_intersection();
++    }
++    return q.get_committed_intersection_type() != intersection_type::none ? int(q.get_committed_instance_id()) : -1;
++}
++
++struct PickParams {
++    uint on;     // record this frame
++    uint x, y;   // the pixel (the shadow pass's grid)
++    uint pad;
++};
++
+ // The moon through windows (BB_RT_MOON_OWN): the nearest hit along the ray. A window (an instance
+ // flagged 32, found glowing by itself on screen) lets the moon in: 1. Anything else blocks it: 0.
+ // No hit at all is the game's own map (fallback): the scene lacks what the camera has not seen (a
+@@ -568,7 +696,8 @@ static float3 to_scene_dir(const constant float4* m, float3 d) {
+     float window_beyond; // BB_RT_WINDOW_BEYOND: its rays go on this far past the glass (m)
+     float moon_reach_out; // BB_RT_MOON_REACH_OUT: outdoors the moon's rays this long (m)
+     float sky_out_max;  // baked sky light up to this is the open sky's (outdoors); above, lamps
+-    float pad_r1, pad_r2;
++    uint lamps;         // composite, the game's own local lights: lanterns raised by BB_RT_FILL_LAMP_MIN
++    uint lamp_gb;       // ... and the G-buffer bound for their normals and highlights
+ };
+ 
+ // A window projector (BB_RT_WINDOW_LIGHT), world space: the moon through one window. Light exists
+@@ -602,6 +731,7 @@ static float3 view_point(constant LightParams& L, float3 x) {
+     float4 spec;  // the game's specular colour (rgb) and power (w)
+     float4 phys;  // x: s² of the inverse-square falloff (0: the game's falloff), y: its core²,
+                   // z: 1/R² of the game's range, w: the source's radius (soft shadows)
++    float4 lamp;  // x: the colour scale BB_RT_FILL_LAMP_MIN gave this lantern (col and spec hold it; <= 1: none)
+ };
+ 
+ // The light's kind (BB_RT_MOTIVATED), in the fraction of col.w (its model stays the integer part):
+@@ -748,8 +878,16 @@ kernel void rt_shadow(depth2d<float, access::read> depth [[texture(0)]],
+                       texture2d<float, access::read> gextra [[texture(7)]],
+                       device const WindowLight* wins [[buffer(11)]],
+                       texture2d<float, access::write> moonlit [[texture(8)]],
++                      device float* pickrec [[buffer(12)]],
++                      constant PickParams& PK [[buffer(13)]],
+                       uint2 gid [[thread_position_in_grid]]) {
+     if (gid.x >= ratio.get_width() || gid.y >= ratio.get_height()) return;
++    // BB_RT_PICK: this frame's record of the pixel at the screen's centre (see PickLog).
++    const bool picking = kPick && PK.on != 0u && gid.x == PK.x && gid.y == PK.y;
++    // ... and per light (index < 256) over the whole frame: pixels it reaches, traced, blocked,
++    // left untraced (under the minimum share or past the ray limit: counted lit).
++    device atomic_uint* lcount = reinterpret_cast<device atomic_uint*>(pickrec + 256);
++    device atomic_uint* icount = reinterpret_cast<device atomic_uint*>(pickrec + 256 + 1024);
+     const uint2 full = min(gid * L.scale + L.scale / 2, uint2(P.size) - 1);
+     const float d = depth.read(full);
+     if (d >= 1.0f) {
+@@ -776,6 +914,23 @@ kernel void rt_shadow(depth2d<float, access::read> depth [[texture(0)]],
+     }
+     const uint t = (full.y / TileSize) * L.tiles_x + full.x / TileSize;
+     const uint count = tiles[t * TileWords];
++    if (picking) {
++        pickrec[0] = 1.0f;
++        pickrec[1] = float(L.frame);
++        pickrec[2] = p.x;
++        pickrec[3] = p.y;
++        pickrec[4] = p.z;
++        pickrec[5] = n.x;
++        pickrec[6] = n.y;
++        pickrec[7] = n.z;
++        pickrec[8] = float(count);
++        pickrec[9] = 0.0f;
++        pickrec[10] = d;
++        pickrec[14] = float(gid.x);
++        pickrec[15] = float(gid.y);
++        pickrec[250] = float(L.has_gnormal);
++        pickrec[11] = pickrec[12] = pickrec[13] = 0.0f;
++    }
+     if (L.pad0 >= 0.0f && gid.x == uint(L.pad0) && gid.y == uint(L.pad2)) {
+         // BB_RT_PROBE_PX: this pixel's tile lights (index, d²/R², N.L, weight, colour, range).
+         const uint m = min(count, 120u);
+@@ -814,6 +969,7 @@ kernel void rt_shadow(depth2d<float, access::read> depth [[texture(0)]],
+         float dist;
+         const float y = dot(light_weight(lights[i], p, n, dir, dist), luma);
+         if (!(y > 0.0f)) continue;
++        if (kPick && PK.on != 0u && i < 256u) atomic_fetch_add_explicit(&lcount[i * 4], 1u, memory_order_relaxed); // reaches
+         // Ours: the visible share of the real sources alone (the hunter's light is unshadowed and
+         // the fills are out, both in the composite).
+         if (L.direct != 0 && light_class(lights[i]) != 0u) continue;
+@@ -832,19 +988,36 @@ kernel void rt_shadow(depth2d<float, access::read> depth [[texture(0)]],
+             if (++picked == max_rays) weakest = weakest_of(pick_y, picked);
+         } else if (y > pick_y[weakest]) {
+             lit += pick_y[weakest]; // the weaker light goes untraced: counted lit
++            if (kPick && PK.on != 0u && pick[weakest] < 256u) atomic_fetch_add_explicit(&lcount[pick[weakest] * 4 + 3], 1u, memory_order_relaxed);
+             pick[weakest] = i;
+             pick_y[weakest] = y;
+             weakest = weakest_of(pick_y, picked);
+         } else {
+             lit += y;
++            if (kPick && PK.on != 0u && i < 256u) atomic_fetch_add_explicit(&lcount[i * 4 + 3], 1u, memory_order_relaxed);
+         }
+     }
+     float r = 1.0f;
+     if (sum > 0.0f) {
+         const float3 o = p + n * (L.bias + 0.002f * p.z);
+         for (uint k = 0; k < picked; ++k) {
++            device float* pk = picking && k < 8u ? pickrec + 16 + k * 28 : nullptr;
++            if (pk) {
++                device const GpuLight& gl = lights[pick[k]];
++                pk[0] = float(pick[k]);
++                pk[1] = pick_y[k];
++                pk[2] = 0.0f;
++                for (uint c = 0; c < 3; ++c) {
++                    pk[3 + c] = gl.pos_k[c];
++                    pk[6 + c] = gl.col[c];
++                }
++                pk[9] = rsqrt(max(gl.pos_k.w, 1e-12f));
++                pickrec[9] = float(k + 1);
++            }
+             if (pick_y[k] < L.min_share * sum) {
+                 lit += pick_y[k];
++                if (pk) pk[2] = 1.0f; // under BB_RT_SHADOW_MIN_SHARE: untraced, counted lit
++                if (kPick && PK.on != 0u && pick[k] < 256u) atomic_fetch_add_explicit(&lcount[pick[k] * 4 + 3], 1u, memory_order_relaxed);
+                 continue;
+             }
+             // Soft shadows: a random point on the light's sphere.
+@@ -866,12 +1039,45 @@ kernel void rt_shadow(depth2d<float, access::read> depth [[texture(0)]],
+             const float rg = lights[pick[k]].phys.z > 0.0f ? rsqrt(lights[pick[k]].phys.z) : range;
+             const float clear = L.direct != 0 ? max(L.clear, min(L.dl_clear * rg, L.dl_clear_max)) : L.clear;
+             q.max_distance = len - clear;
+-            const bool blocked = q.max_distance > 0.0f && blocked_ray(q, accel, recs, texs, L.alpha_max);
++            bool blocked;
++            if (kPick && pk) {
++                pk[10] = q.origin.x;
++                pk[11] = q.origin.y;
++                pk[12] = q.origin.z;
++                pk[13] = q.direction.x;
++                pk[14] = q.direction.y;
++                pk[15] = q.direction.z;
++                pk[16] = q.max_distance;
++                pk[17] = clear;
++                pk[18] = size;
++                if (q.max_distance > 0.0f) {
++                    blocked = pick_ray(q, accel, recs, texs, L.alpha_max, pk + 19);
++                } else {
++                    blocked = false;
++                    for (uint c = 19; c < 28; ++c) pk[c] = -2.0f;
++                }
++            } else if (kPick && PK.on != 0u) {
++                // ... and per blocking instance (index < 4096): rays it blocked this frame.
++                const int bi = q.max_distance > 0.0f ? blocked_inst(q, accel, recs, texs, L.alpha_max) : -1;
++                blocked = bi >= 0;
++                if (bi >= 0 && bi < 4096) atomic_fetch_add_explicit(&icount[bi], 1u, memory_order_relaxed);
++            } else {
++                blocked = q.max_distance > 0.0f && blocked_ray(q, accel, recs, texs, L.alpha_max);
++            }
+             if (!blocked) lit += pick_y[k];
++            if (kPick && PK.on != 0u && pick[k] < 256u) {
++                atomic_fetch_add_explicit(&lcount[pick[k] * 4 + 1], 1u, memory_order_relaxed); // traced
++                if (blocked) atomic_fetch_add_explicit(&lcount[pick[k] * 4 + 2], 1u, memory_order_relaxed);
++            }
+             atomic_fetch_add_explicit(&counts[1], 1u, memory_order_relaxed);
+             if (blocked) atomic_fetch_add_explicit(&counts[2], 1u, memory_order_relaxed);
+         }
+         r = clamp(lit / sum, 0.0f, 1.0f);
++        if (picking) {
++            pickrec[11] = sum;
++            pickrec[12] = lit;
++            pickrec[13] = r;
++        }
+         if (L.pad0 >= 0.0f && gid.x == uint(L.pad0) && gid.y == uint(L.pad2)) {
+             probe[4] = r;
+             probe[5] = sum;
+@@ -1037,6 +1243,19 @@ kernel void rt_shadow(depth2d<float, access::read> depth [[texture(0)]],
+             }
+         }
+     }
++    // BB_RT_PICK search (PK.on 2): a pixel whose light shadow flipped since the last frame on the
++    // same surface (depth within 0.05 %, so not an edge the camera's jitter moves across), over
++    // 4.5 m away (not the hunter), with local light; the first one found goes into pickrec[248] as
++    // y * 65536 + x + 1.
++    if (kPick && PK.on == 2u && sum > 0.0f && p.z > 4.5f) {
++        const float4 h = history.read(gid);
++        if (abs(h.g - p.z) < 0.0005f * p.z && abs(h.r - r) > 0.5f) {
++            device atomic_uint* found = reinterpret_cast<device atomic_uint*>(pickrec + 248);
++            uint expected = 0u;
++            atomic_compare_exchange_weak_explicit(found, &expected, gid.y * 65536u + gid.x + 1u,
++                                                  memory_order_relaxed, memory_order_relaxed);
++        }
++    }
+     // Temporal accumulation: the last frame's share at this point (camera reprojection, the
+     // depth must agree).
+     float frames = 1.0f;
+@@ -1373,6 +1592,59 @@ fragment CompOut rt_lcomp_fs(float4 pos [[position]], float4 c0 [[color(0)]], fl
+             local1 = (rs * r + hs * L.pad3 + os) * fres * L.dl_spec;
+         }
+     }
++    if (L.direct == 0 && L.lamps != 0 && !stock_half) {
++        // BB_RT_FILL_LAMP_MIN with the game's own local lights: a lantern the game draws dim (the
++        // blue fill lights its post) is raised to lamp brightness. The game's buffers hold its
++        // light at the game's colour; the rest (colour x (k - 1)) is added here, under the same
++        // visible share, whose weights already use the raised colour.
++        const float dz = depth.read(px);
++        if (dz < 1.0f) {
++            const float3 p = view_pos(int2(px), dz, P);
++            float3 n = depth_normal(int2(px), p, depth, P);
++            float gloss = 0.0f;
++            float3 g2 = float3(0.0f);
++            if (L.lamp_gb != 0) {
++                const float3 nw = gnormal.read(px).xyz * 2.0f - 1.0f;
++                const float3 nv = float3(dot(L.view[0].xyz, nw), dot(L.view[1].xyz, nw), dot(L.view[2].xyz, nw));
++                if (dot(nv, nv) > 0.25f) n = normalize(nv);
++                gloss = clamp(gmat.read(px).x, 0.0f, 1.0f);
++                const float3 g = clamp(gspec.read(px).rgb, 0.0f, 1.0f);
++                g2 = g * g;
++            }
++            if (dot(n, p) > 0.0f) n = -n;
++            const float3 v = -normalize(p);
++            const float ndv = clamp(dot(n, v), 0.0f, 1.0f);
++            const float xg = exp2(13.0f * gloss);
++            const uint t = (px.y / TileSize) * L.tiles_x + px.x / TileSize;
++            const uint count = tiles[t * TileWords];
++            float3 ed = float3(0.0f), es = float3(0.0f);
++            for (uint j = 0; j < count; ++j) {
++                device const GpuLight& l = lights[tiles[t * TileWords + 1 + j]];
++                if (!(l.lamp.x > 0.0f) || abs(l.lamp.x - 1.0f) < 0.001f) continue; // raised or flickered
++                const float extra = 1.0f - 1.0f / l.lamp.x;
++                float3 ld;
++                float dist;
++                const float3 dd = light_weight(l, p, n, ld, dist);
++                if (all(dd <= 0.0f)) continue;
++                ed += dd * extra;
++                if (L.lamp_gb != 0) {
++                    const float ndl = dot(n, ld);
++                    const float d2 = dist * dist;
++                    const float cone = light_cone(l, p);
++                    const float3 h = normalize(ld + v);
++                    const float pw = max(l.spec.w, 0.01f);
++                    const float sp = max(1.0f, pw * xg / (0.01f * xg + pw));
++                    const bool inv_sq = l.col.w >= 0.5f;
++                    const float sf = inv_sq ? clamp(1.0f - d2 * l.phys.z, 0.0f, 1.0f) * cone * pow(ndl, 0.1f)
++                                            : light_falloff(l, d2) * cone * ndl;
++                    es += max(l.spec.rgb, 0.0f) * (sf * (sp + 2.0f) * 0.125f * pow(max(dot(n, h), 0.0f), sp)) * extra;
++                }
++            }
++            const float3 fres = g2 + (1.0f - g2) * pow(1.0f - ndv, 5.0f) * gloss * gloss;
++            local0 += ed * (1.0f - 0.5f * g2) * r;
++            if (L.lamp_gb != 0) local1 += es * fres * L.dl_spec * r;
++        }
++    }
+     if (L.direct != 0 && L.has_gnormal > 1u && px.x % 4 == 0 && px.y % 4 == 0) {
+         // BB_RT_COMPARE: per cell of an 8x6 grid, the game's local light (every light, unshadowed)
+         // and ours (diffuse + specular, luma x 1000), and the moon's.
+@@ -2598,7 +2870,8 @@ kernel void rt_dnprep(depth2d<float, access::read> depth [[texture(0)]],
+     float moon_key;
+     uint32_t window_count;
+     float window_tint, window_beyond;
+-    float moon_reach_out, sky_out_max, pad_r1, pad_r2;
++    float moon_reach_out, sky_out_max;
++    uint32_t lamps, lamp_gb;
+ };
+ struct WindowLightHost {
+     float c[4], u[4], v[4], n[4], d[4], col[4];
+@@ -2611,8 +2884,9 @@ kernel void rt_dnprep(depth2d<float, access::read> depth [[texture(0)]],
+     float m[16];
+     float spec[4];
+     float phys[4];
++    float lamp[4]; ///< x: the colour scale BB_RT_FILL_LAMP_MIN gave this lantern (1: none)
+ };
+-static_assert(sizeof(GpuLight) == 128);
++static_assert(sizeof(GpuLight) == 144);
+ 
+ constexpr uint32_t TileSize = 16, TileWords = 512;
+ 
+@@ -2712,9 +2986,25 @@ int EnvInt(const char* name, int fallback) {
+ }
+ 
+ constexpr uint32_t Pad = 1u << 20;      // view positions before slot 0: negative slot biases
+-constexpr uint32_t Ring = 3;            // frames in flight
+-constexpr uint32_t SamplesPerFrame = 16; // counter samples: convert, BLAS, TLAS, trace, shadows, composite
+-constexpr uint32_t SampleFrames = 256;
++// Frames in flight: a ring slot (instance descriptors, instance records, light buffer, TLAS,
++// scratch, a dynamic model's acceleration structure) is written again Ring frames later without
++// waiting for the GPU. The port lets the CPU run up to 4 frames ahead (ObjectMotion::FrameSlots;
++// the ray tracing pass ends after its last wait), so with 3 a slot was rewritten while the GPU
++// still built or traced that frame: a GPU address fault, then the GPU stuck, where frames ran
++// long (a water mirror's second scene pass). 8: room to spare.
++constexpr uint32_t Ring = 8;
++constexpr uint32_t KeepFrames = 16;     // frames a replaced GPU object outlives its last use
++// Counter samples, a pair per pass: convert, BLAS, TLAS, GI (0-7), light shadows, light composite
++// (8-11), fog, post (12-15), reflections (16-17). A sample buffer holds at most 4096 samples.
++constexpr uint32_t SamplesPerFrame = 18;
++constexpr uint32_t SampleFrames = 128;
++constexpr uint32_t PickSlot = 256 + 256 * 4 + 4096; // BB_RT_PICK: words per ring slot (pixel record, per-light counts, per-instance blocks)
++
++/// BB_RT_FLAME_FX: a flame light's brightness factor and world offset (m) this frame.
++struct FlameFxState {
++    float k = 1.0f;
++    float o[3] = {0.0f, 0.0f, 0.0f};
++};
+ 
+ struct State {
+     std::mutex mutex;
+@@ -2774,7 +3064,8 @@ int EnvInt(const char* name, int fallback) {
+     int fit_flip = -1;
+     uint64_t stat_lights = 0, stat_segments = 0, stat_rejected = 0, stat_light_draws = 0,
+              stat_light_frames = 0, stat_fit_failed = 0;
+-    double gpu_light_ms[2]{};
++    double gpu_light_ms[3]{}; ///< shadows, composite, reflections (summed over light runs)
++    uint64_t gpu_refl_runs = 0;
+     id<MTLBuffer> shadow_counts; ///< per ring slot: lit pixels, rays, blocked, ratio < 0.5, < 0.9, tile lights
+     uint64_t shadow_sum[6]{};
+     uint64_t gpu_light_frames = 0;
+@@ -2794,6 +3085,15 @@ int EnvInt(const char* name, int fallback) {
+         uint64_t dyn_bytes[Ring]{};
+         uint32_t dyn_frame[Ring]{};   ///< the frame each slot was made in (refit source: the last one)
+         uint32_t dyn_tris = 0, dyn_built = 0;
++        // BB_RT_DYN_NEAR / BB_RT_DYN_FAR: the frame each slot was last placed in the scene (a slot
++        // is made again only once no frame in flight uses it), the slot holding the newest
++        // structure, the view to world of the frame it was made in (a kept structure is placed by
++        // the camera's motion since, as a static one), and the draw's last measured distance.
++        uint32_t dyn_use[Ring]{};
++        int dyn_cur = -1;
++        bool dyn_view_ok = false;
++        float dyn_inv_view[12]{};
++        float dyn_dist = -1.0f;
+         id<MTLBuffer> uvs;         ///< alpha tested: the UVs of each triangle corner (half2)
+         uint32_t uv_tris = 0;
+         // Kept in view (BB_RT_KEEP): the static instance's last state, and the frames it was drawn.
+@@ -2803,7 +3103,23 @@ int EnvInt(const char* name, int fallback) {
+         id<MTLTexture> inst_tex, inst_albedo;
+     };
+     std::unordered_map<uint64_t, Entry> cache;
+-    std::vector<std::pair<uint32_t, id<MTLAccelerationStructure>>> retired; ///< freed after Ring+2 frames
++    std::vector<std::pair<uint32_t, id<MTLAccelerationStructure>>> retired; ///< freed after KeepFrames frames
++    /// Buffers, textures and acceleration structures replaced by bigger ones, kept KeepFrames frames:
++    /// the frame's command buffers hold no references (commandBufferWithUnretainedReferences), so
++    /// one dropped at once was freed under work still queued or running (a GPU address fault, then
++    /// the GPU stuck: a frame whose light runs outgrew the light buffer replaced it mid-frame).
++    std::vector<std::pair<uint32_t, id>> graveyard;
++    /// Textures sized by the light run (BB_RT's per-run work at the pass's resolution): a water
++    /// mirror's second scene pass at half size alternated with the full one every frame, and each
++    /// switch made new textures and dropped the ones the other run's queued work still used. One
++    /// set per size (up to 4), its own history flag.
++    struct SizedTex {
++        uint64_t key;
++        id<MTLTexture> tex;
++        uint32_t used;
++    };
++    std::vector<SizedTex> sized[12];
++    std::unordered_map<uint64_t, bool> ratio_hist, refl_hist;
+     std::vector<std::pair<uint32_t, id<MTLBuffer>>> retired_uvs;
+     id<MTLComputePipelineState> p_uvgather;
+     id<MTLBuffer> inst_recs[Ring], tex_table[Ring];
+@@ -2821,7 +3137,7 @@ int EnvInt(const char* name, int fallback) {
+     id<MTLTexture> refls[2];
+     bool refl_history = false;
+     int reflections = 1;
+-    float refl_min_gloss = 0.45f, refl_strength = 1.0f;
++    float refl_min_gloss = 0.6f, refl_strength = 1.0f;
+     uint64_t stat_refl_frames = 0;
+     id<MTLComputePipelineState> p_fogshafts, p_fogapply;
+     id<MTLBuffer> fog_buf;          ///< this frame's fog sets (the light composite's buffer 0)
+@@ -2829,7 +3145,7 @@ int EnvInt(const char* name, int fallback) {
+     id<MTLTexture> fogs[2];
+     id<MTLTexture> fogl[2];         ///< the lamp haze (RGBA16F, fog resolution)
+     float lamp_density = 0.0f, lamp_g = 0.2f;
+-    int lamp_steps = 6;
++    int lamp_steps = 4;
+     float lamp_max_r = 25.0f;
+     int lamp_warm = 1;
+     float lamp_r = 1.0f; ///< BB_RT_FOG_LAMP_R: the haze's sphere, this share of a light's game range
+@@ -2841,6 +3157,65 @@ int EnvInt(const char* name, int fallback) {
+     float fill_rb = 3.25f; ///< BB_RT_FILL_RB: warm lights of 8 m and up with red under this x blue are fills
+     int window_spots = 1; ///< BB_RT_WINDOW_SPOTS: cool spots up to BB_RT_WINDOW_SPOT_R are moonlight through windows
+     float window_spot_r = 50.0f;
++    // BB_RT_FILL_LAMP_MIN (after bloodborne-pc-path-tracing's Rt::LampFloor): a static warm lamp
++    // or lantern whose colour sums under this is raised to it (2.0: the dimmest regular lamp,
++    // 1.000 0.678 0.498; 0: off). The checkpoint and wall lanterns (0.200 0.150 0.072) are drawn
++    // dim because the blue fill lights their posts; raised, their light and shadows show.
++    float lantern_min = 2.0f;
++    // BB_RT_LANTERN_GAIN: a further factor for the raised lights with the lantern hue only (green
++    // >= 0.7 x red, blue <= 0.4 x red: the checkpoint and wall lanterns), not the other lamps.
++    float lantern_gain = 1.0f;
++    // BB_RT_CHECKPOINT_GAIN: the checkpoint lamp's own light (cool blue-white, 0.961 1.398 2.600,
++    // 6 m, a point light) raised by this factor and made a real source: its light and shadows
++    // show. The game draws it as a fill; the lantern rules above never take it (it is not
++    // flame-coloured). 1: off.
++    float checkpoint_gain = 1.0f;
++    /// Checkpoint lamps found (world position, frame first found): kept once found, the gain
++    /// fading in over BB_RT_CHECKPOINT_FADE frames.
++    struct CheckpointLamp {
++        std::array<float, 3> w;
++        uint32_t first;
++    };
++    std::vector<CheckpointLamp> checkpoint_lamps;
++    uint32_t checkpoint_fade = 60;
++    // A flame-coloured light across frames (bloodborne-pc-path-tracing's fill_vis entry and
++    // DirectTrack): where it was first and last seen, its colour sum, and what it latched.
++    struct LanternTrack {
++        float anchor[3]; ///< world position where it was first seen
++        float w[3];      ///< world position last seen
++        uint32_t first, last;
++        bool logged;
++        float sum;   ///< the game's colour sum last frame (a match needs a similar one)
++        bool warm;   ///< latched: Rt::WarmEmitter's hue once
++        bool mobile; ///< latched: moved over 0.5 m from where it was first seen (carried)
++        // BB_RT_FILL_FLICKER: the colour sum last frame, the sign of its last step over the
++        // threshold, the reversals counted, latched once there are 6: a flame (the game animates
++        // fire lights frame by frame and keeps designer fills constant).
++        float flick_last;
++        int flick_sign;
++        uint32_t flick_turns;
++        bool flickers;
++        uint64_t id; ///< seeds its flame noise and sway (BB_RT_FLAME_FX)
++        uint32_t fx_frame; ///< the frame its effects were made (the second light pass reuses them)
++        FlameFxState fx;   ///< this frame's
++        // Rt::FlickerState: the colour sum's slow running mean, its smoothed value, and how much
++        // the game itself flickers it (running mean of |sum / mean - 1|).
++        float fl_mean, fl_slow, fl_dev;
++    };
++    std::vector<LanternTrack> lantern_tracks;
++    uint64_t lantern_next_id = 1;
++    // BB_RT_FLAME_FX (bloodborne-pc-path-tracing's emitter pass): flicker, sway, fire lift and
++    // the big fires' gain for flame lights (warm or flickering, their fixtures' lights, carried
++    // flames). The Windows defaults; see the settings where they are read.
++    int flame_fx = 1;
++    int raise_carried = 1; ///< BB_RT_RAISE_CARRIED: carried flames (the hand torch) raised by the floor too
++    float fx_flicker = 2.5f, fx_flicker_avg = 0.02f, fx_flicker_smooth = 0.1f;
++    float fx_steady = 0.35f, fx_steady_dev = 0.05f, fx_big_flicker = 0.5f, fx_big_fast = 0.5f;
++    float fx_big_gain = 1.5f, fx_bright = 2.0f, fx_sway = 0.15f, fx_fixed_sway = 0.015f;
++    float fx_candle_rmax = 3.0f, fx_lamp_rmin = 1.0f, fx_lamp_rmax = 6.0f;
++    float fx_fire_lift = 0.5f, fx_fire_rmin = 10.0f;
++    std::chrono::steady_clock::time_point fx_t0 = std::chrono::steady_clock::now();
++    float lantern_flicker = 0.01f; ///< BB_RT_FILL_FLICKER: a step over this share of the colour sum counts (0: off)
+     // BB_RT_MOTIVATED: only real sources light the scene (fills removed, the hunter's own a share).
+     int motivated = 1;
+     float player_light = 0.15f;
+@@ -2914,8 +3289,8 @@ int EnvInt(const char* name, int fallback) {
+     float window_haze = 0.0f; ///< BB_RT_WINDOW_HAZE: the beams' air (1/m)
+     float moon_haze = 0.0f, moon_haze_g = 0.5f, moon_haze_dist = 40.0f; ///< BB_RT_MOON_HAZE, _G, _DIST
+     float moon_haze_open = 8.0f; ///< BB_RT_MOON_HAZE_OPEN (m)
+-    int moon_haze_steps = 12; ///< BB_RT_MOON_HAZE_STEPS
+-    int window_haze_steps = 8; ///< BB_RT_WINDOW_HAZE_STEPS
++    int moon_haze_steps = 4; ///< BB_RT_MOON_HAZE_STEPS
++    int window_haze_steps = 4; ///< BB_RT_WINDOW_HAZE_STEPS
+     uint64_t stat_window_flagged = 0, stat_window_pixels = 0;
+     std::unordered_map<uint64_t, WindowInfo> windows; ///< each window's inventory, by its draw's identity
+     uint32_t window_next_id = 1;
+@@ -2951,7 +3326,7 @@ int EnvInt(const char* name, int fallback) {
+     int shot_session = 0;
+     bool fog_history = false;
+     float fog_prev_view[12]{}, fog_prev_proj[4]{}, fog_prev_jitter[2]{}, fog_prev_size[2]{};
+-    int fog_shafts = 1, fog_steps = 12, fog_split = 0, refl_split = 0;
++    int fog_shafts = 1, fog_steps = 4, fog_split = 0, refl_split = 0;
+     float fog_shaft = 0.6f;
+     id<MTLBuffer> fog_stats;      ///< per ring slot: the sum of the shares (1/1024) and the count
+     float fog_mean = 1.0f;
+@@ -3011,12 +3386,61 @@ int EnvInt(const char* name, int fallback) {
+     id<MTLCounterSampleBuffer> samples;
+     double tick_ns = 1.0;
+     // Statistics (printed every 300 frames).
++    // BB_RT_DYN_NEAR (10 m) / BB_RT_DYN_FAR (25 m): a skinned draw this far from the camera keeps
++    // its structure for 2 / 4 frames (placed by the camera's motion) instead of a refit every
++    // frame; 0: off. The distance comes from one of its view positions, read back Ring frames later.
++    float dyn_near = 10.0f, dyn_far = 25.0f;
++    id<MTLComputePipelineState> p_dynprobe;
++    id<MTLBuffer> dyn_probe_out[Ring], dyn_probe_idx[Ring];
++    uint32_t dyn_probe_cap[Ring]{};
++    std::vector<uint64_t> dyn_probe_keys[Ring];
++    uint64_t stat_dyn_reused = 0;
+     uint64_t stat_frames = 0, stat_tris = 0, stat_geoms = 0, stat_skipped = 0, stat_empty = 0;
+     double stat_cpu_ms = 0;
+-    double gpu_ms[4]{};
++    double gpu_ms[6]{}; ///< convert, BLAS, TLAS, GI, fog, post (fog over gpu_fog_frames)
+     bool frame_had_lights = false;
+     std::atomic<bool> paused{false}; ///< F9: the game's own lighting
+-    uint64_t gpu_frames = 0;
++    uint64_t gpu_frames = 0, gpu_fog_frames = 0;
++    // Frame pacing, from FrameStart to FrameStart: the 300-frame lines and the slow-stretch lines.
++    // gpu_last: each pass's latest GPU time (convert, BLAS, TLAS, GI, fog, post, shadows, composite,
++    // reflections), written by the completion handlers.
++    std::chrono::steady_clock::time_point frame_clock{}, start_clock{}, slow_clock{};
++    bool frame_clock_valid = false;
++    double ft_sum = 0, ft_max = 0;
++    uint64_t ft_count = 0, ft_slow = 0, ft_very_slow = 0;
++    double ft_window[30]{};
++    uint32_t ft_window_pos = 0, ft_window_n = 0;
++    double gpu_last[9]{};
++    // Animated models' full builds by reason (see BuildScene), and those never built before.
++    uint64_t stat_dyn_full[5]{}, stat_dyn_first = 0;
++    // BB_RT_PICK=<seconds after the level's first frame>: from then, BB_RT_PICK_FRAMES frames (240) of
++    // the light shadow rays at the screen's centre, one line a frame (PickLog).
++    bool shadow_gnormal = true; ///< BB_RT_SHADOW_GNORMAL
++    float pick_at = 0.0f;
++    int pick_frames = 240, pick_logged = 0;
++    int pick_x = -1, pick_y = -1; ///< the pixel found blinking (the shadow grid), -1: still searching
++    id<MTLBuffer> pick_buf; ///< Ring slots of PickSlot words: rt_shadow's pixel record (256), then 4 counts per light (256 lights)
++    struct PickLight {
++        float w[3], col[3], range, lamp;
++        uint32_t kind;
++    };
++    std::vector<PickLight> pick_lights[Ring]; ///< each ring slot's lights (world position, colour, game range, lamp scale)
++    std::unordered_map<uint64_t, uint32_t> pick_prev_blocks; ///< blocked rays per instance key, the last frame logged
++    struct PickInst {
++        uint64_t key = 0, ps = 0;
++        uint32_t mask = 0, kind = 0, built = 0;
++        bool alpha = false, uvs = false;
++    };
++    std::vector<PickInst> pick_inst[Ring]; ///< the TLAS instances of each ring slot's frame
++    // The BLAS cache rules of bloodborne-pc-path-tracing (rt_blas_cache.h, "BLAS cache" and
++    // "Hitches" in its PATH_TRACING.md): the occurrence in the key, the refit stagger, the rebuild
++    // budget and a memory cap.
++    bool occ_key = true;          ///< BB_RT_OCCURRENCE_KEY
++    bool refit_stagger = true;    ///< BB_RT_REFIT_STAGGER
++    int64_t rebuild_budget = 0;   ///< BB_RT_REBUILD_BUDGET triangles of full builds a frame (0: no limit)
++    uint64_t blas_cap = 0;        ///< BB_RT_BLAS_MB in bytes (0: no cap)
++    uint64_t stat_deferred = 0, stat_held = 0, stat_budget_refits = 0, stat_capped = 0;
++    uint32_t last_lights = 0, last_instances = 0, last_dynamic = 0, last_refitted = 0, last_built = 0;
+ };
+ 
+ State& St() {
+@@ -3024,16 +3448,52 @@ int EnvInt(const char* name, int fallback) {
+     return s;
+ }
+ 
++/// A GPU object about to be replaced stays alive KeepFrames frames (see State::graveyard).
++static void Bury(State& s, id object) {
++    if (object) s.graveyard.emplace_back(s.frame, object);
++}
++
++enum : int { kTexRatio0 = 0, kTexRatio1, kTexMoonOwn, kTexMoonlit, kTexRefl0, kTexRefl1, kTexBefore0,
++             kTexBefore1, kTexMid0, kTexMid1 };
++
++/// The slot's texture of this format and size (State::sized): kept, not remade, when the light
++/// runs of a frame differ in size; the one used longest ago goes (kept alive) past 4 sizes.
++static id<MTLTexture> Sized(State& s, int slot, MTLPixelFormat format, NSUInteger w, NSUInteger h,
++                            MTLTextureUsage usage) {
++    const uint64_t key = (uint64_t(format) << 48) ^ (uint64_t(w) << 24) ^ uint64_t(h) ^ (uint64_t(usage) << 60);
++    auto& v = s.sized[slot];
++    for (auto& e : v) {
++        if (e.key == key) {
++            e.used = s.frame;
++            return e.tex;
++        }
++    }
++    if (v.size() >= 4) {
++        auto old = std::min_element(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.used < b.used; });
++        Bury(s, old->tex);
++        v.erase(old);
++    }
++    MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
++                                                                                 width:w
++                                                                                height:h
++                                                                             mipmapped:NO];
++    d.usage = usage;
++    d.storageMode = MTLStorageModePrivate;
++    id<MTLTexture> t = [s.device newTextureWithDescriptor:d];
++    if (t) v.push_back({key, t, s.frame});
++    return t;
++}
++
+ id<MTLComputePipelineState> Pipeline(id<MTLLibrary> lib, NSString* name) {
+     NSError* error = nil;
+     id<MTLFunction> fn = [lib newFunctionWithName:name];
+     if (!fn) {
+-        std::printf("Ray tracing: kernel %s missing\n", name.UTF8String);
++        RtLog("Ray tracing: kernel %s missing\n", name.UTF8String);
+         return nil;
+     }
+     id<MTLComputePipelineState> p = [lib.device newComputePipelineStateWithFunction:fn error:&error];
+     if (!p) {
+-        std::printf("Ray tracing: pipeline %s: %s\n", name.UTF8String,
++        RtLog("Ray tracing: pipeline %s: %s\n", name.UTF8String,
+                     error ? error.localizedDescription.UTF8String : "unknown");
+     }
+     return p;
+@@ -3075,7 +3535,7 @@ bool Ready(void* device_handle) {
+     @autoreleasepool {
+         s.device = (__bridge id<MTLDevice>)device_handle;
+         if (!s.device || !s.device.supportsRaytracing) {
+-            std::printf("Ray tracing: off (this Metal device has no ray tracing)\n");
++            RtLog("Ray tracing: off (this Metal device has no ray tracing)\n");
+             return false;
+         }
+         NSError* error = nil;
+@@ -3084,7 +3544,7 @@ bool Ready(void* device_handle) {
+         options.mathMode = MTLMathModeSafe;
+         id<MTLLibrary> lib = [s.device newLibraryWithSource:@(kSource) options:options error:&error];
+         if (!lib) {
+-            std::printf("Ray tracing: off (kernels did not compile: %s)\n",
++            RtLog("Ray tracing: off (kernels did not compile: %s)\n",
+                         error ? error.localizedDescription.UTF8String : "unknown");
+             return false;
+         }
+@@ -3094,9 +3554,21 @@ bool Ready(void* device_handle) {
+         s.p_gi = Pipeline(lib, @"rt_gi");
+         s.p_apply = Pipeline(lib, @"rt_apply");
+         s.p_check = Pipeline(lib, @"rt_check");
++        Bury(s, s.check_counts);
+         s.check_counts = [s.device newBufferWithLength:16 * Ring options:MTLResourceStorageModeShared];
+         s.p_lcull = Pipeline(lib, @"rt_lcull");
+-        s.p_shadow = Pipeline(lib, @"rt_shadow");
++        {
++            // BB_RT_PICK: the probe compiled in only when asked for (kPick, function constant 0).
++            const bool pick = EnvFloat("BB_RT_PICK", 0.0f) > 0.0f;
++            MTLFunctionConstantValues* cv = [MTLFunctionConstantValues new];
++            [cv setConstantValue:&pick type:MTLDataTypeBool atIndex:0];
++            NSError* ferr = nil;
++            id<MTLFunction> fn = [lib newFunctionWithName:@"rt_shadow" constantValues:cv error:&ferr];
++            if (fn) s.p_shadow = [s.device newComputePipelineStateWithFunction:fn error:&ferr];
++            if (!s.p_shadow) {
++                RtLog("Ray tracing: pipeline rt_shadow: %s\n", ferr ? ferr.localizedDescription.UTF8String : "unknown");
++            }
++        }
+         s.p_sdebug = Pipeline(lib, @"rt_sdebug");
+         s.p_ldebug = Pipeline(lib, @"rt_ldebug");
+         s.p_skymean = Pipeline(lib, @"rt_skymean");
+@@ -3109,7 +3581,10 @@ bool Ready(void* device_handle) {
+         s.p_portals = Pipeline(lib, @"rt_portals");
+         s.p_grade = Pipeline(lib, @"rt_grade");
+         s.p_dnprep = Pipeline(lib, @"rt_dnprep");
++        s.p_dynprobe = Pipeline(lib, @"rt_dynprobe"); // optional: BB_RT_DYN_NEAR / FAR off without it
++        Bury(s, s.sky_acc);
+         s.sky_acc = [s.device newBufferWithLength:16 options:MTLResourceStorageModePrivate];
++        Bury(s, s.probe_buf);
+         s.probe_buf = [s.device newBufferWithLength:8192 options:MTLResourceStorageModeShared];
+         std::memset(s.probe_buf.contents, 0, 8192);
+         s.f_lcomp_vs = [lib newFunctionWithName:@"rt_lcomp_vs"];
+@@ -3118,7 +3593,7 @@ bool Ready(void* device_handle) {
+             !s.p_shadow || !s.p_sdebug || !s.p_ldebug || !s.p_skymean || !s.p_uvgather || !s.p_reflect ||
+             !s.p_storescene || !s.p_fogshafts || !s.p_fogapply || !s.p_lummeter || !s.p_dnprep || !s.f_lcomp_vs ||
+             !s.f_lcomp_fs) {
+-            std::printf("Ray tracing: off (a pipeline failed)\n");
++            RtLog("Ray tracing: off (a pipeline failed)\n");
+             return false;
+         }
+         // BB_RT_LOOK (1): the motivated-light look (bloodborne-pc-path-tracing's): the flat ambient
+@@ -3143,11 +3618,25 @@ bool Ready(void* device_handle) {
+         s.debug_gain = EnvFloat("BB_RT_DEBUG_GAIN", 0.15f);
+         s.blas_cache = EnvInt("BB_RT_BLAS_CACHE", 1);
+         s.dyn_rebuild = std::max(1, EnvInt("BB_RT_DYN_REBUILD", 30));
++        s.shadow_gnormal = EnvInt("BB_RT_SHADOW_GNORMAL", 1) != 0;
++        s.pick_at = std::max(0.0f, EnvFloat("BB_RT_PICK", 0.0f));
++        s.pick_frames = std::max(1, EnvInt("BB_RT_PICK_FRAMES", 240));
++        // BB_RT_PICK_PX=x,y: record this pixel of the shadow grid (no search).
++        if (const char* pp = std::getenv("BB_RT_PICK_PX"); pp && std::sscanf(pp, "%d,%d", &s.pick_x, &s.pick_y) != 2) {
++            s.pick_x = s.pick_y = -1;
++        }
++        s.occ_key = EnvInt("BB_RT_OCCURRENCE_KEY", 1) != 0;
++        s.refit_stagger = EnvInt("BB_RT_REFIT_STAGGER", 1) != 0;
++        s.rebuild_budget = std::max(0, EnvInt("BB_RT_REBUILD_BUDGET", 1048576));
++        s.blas_cap = uint64_t(std::max(0, EnvInt("BB_RT_BLAS_MB", 4096))) * 1048576ull;
++        s.dyn_near = std::max(0.0f, EnvFloat("BB_RT_DYN_NEAR", 10.0f));
++        s.dyn_far = std::max(0.0f, EnvFloat("BB_RT_DYN_FAR", 25.0f));
+         s.skin_mask = EnvInt("BB_RT_SKIN_MASK", -1);
+         s.dyn_mask = EnvInt("BB_RT_DYN_MASK", -1);
+         s.refresh_frames = std::max(1, EnvInt("BB_RT_REFRESH", 120));
+         s.refresh_tris = std::max(0, EnvInt("BB_RT_REFRESH_TRIS", 150000));
+         s.evict_frames = std::max(Ring + 2, uint32_t(EnvInt("BB_RT_EVICT", 300)));
++        RtLog("Ray tracing: %u frames in flight per ring slot, replaced GPU objects kept %u frames\n", Ring, KeepFrames);
+         // The game draws only what is in view: a pillar behind the camera casts no shadow, and the
+         // shadows on the floor change as the camera turns. Static entries drawn in BB_RT_KEEP_USES
+         // frames stay in the scene for BB_RT_KEEP frames out of view (world-anchored; a moving prop
+@@ -3193,11 +3682,14 @@ bool Ready(void* device_handle) {
+         s.gi_scale = std::clamp(EnvInt("BB_RT_GI_SCALE", 2), 1, 4);
+         s.reflections = EnvInt("BB_RT_REFLECT", look ? 1 : 0);
+         s.fog_shafts = EnvInt("BB_RT_FOG", look ? 1 : 0);
+-        s.fog_steps = std::clamp(EnvInt("BB_RT_FOG_STEPS", 12), 1, 32);
++        // 4 steps per fog march (moon, lamps, indoor moon, window beams), jittered per pixel and
++        // frame with history, as bloodborne-pc-path-tracing's "Fog march 4 steps by default"
++        // (8 -> 4: 1.06 -> 0.65 ms, no visible banding); they were 12, 6, 12 and 8.
++        s.fog_steps = std::clamp(EnvInt("BB_RT_FOG_STEPS", 4), 1, 32);
+         s.fog_split = EnvInt("BB_RT_FOG_SPLIT", 0);
+         s.lamp_density = std::max(0.0f, EnvFloat("BB_RT_FOG_LAMPS", look ? (drama ? 0.04f : 0.02f) : 0.0f));
+         s.lamp_g = std::clamp(EnvFloat("BB_RT_FOG_LAMP_G", 0.2f), -0.9f, 0.9f);
+-        s.lamp_steps = std::clamp(EnvInt("BB_RT_FOG_LAMP_STEPS", 6), 1, 32);
++        s.lamp_steps = std::clamp(EnvInt("BB_RT_FOG_LAMP_STEPS", 4), 1, 32);
+         s.lamp_max_r = std::max(0.5f, EnvFloat("BB_RT_FOG_LAMP_MAX_R", 25.0f));
+         s.lamp_warm = EnvInt("BB_RT_FOG_LAMP_WARM", 1);
+         s.lamp_r = std::clamp(EnvFloat("BB_RT_FOG_LAMP_R", 1.0f), 0.1f, 3.0f);
+@@ -3212,6 +3704,43 @@ bool Ready(void* device_handle) {
+         s.window_spot_r = std::max(1.0f, EnvFloat("BB_RT_WINDOW_SPOT_R", 50.0f));
+         s.flame_rb = std::max(1.0f, EnvFloat("BB_RT_FLAME_RB", 4.0f));
+         s.motivated = EnvInt("BB_RT_MOTIVATED", look ? 1 : 0);
++        s.lantern_min = std::clamp(EnvFloat("BB_RT_FILL_LAMP_MIN", 2.0f), 0.0f, 100.0f);
++        s.lantern_flicker = std::clamp(EnvFloat("BB_RT_FILL_FLICKER", 0.01f), 0.0f, 1.0f);
++        s.lantern_gain = std::clamp(EnvFloat("BB_RT_LANTERN_GAIN", 1.0f), 0.0f, 100.0f);
++        s.checkpoint_gain = std::clamp(EnvFloat("BB_RT_CHECKPOINT_GAIN", 1.0f), 1.0f, 100.0f);
++        s.checkpoint_fade = uint32_t(std::clamp(EnvInt("BB_RT_CHECKPOINT_FADE", 60), 1, 6000));
++        // BB_RT_FLAME_FX: bloodborne-pc-path-tracing's flame handling (its BB_RT_EMITTER_* values).
++        s.flame_fx = EnvInt("BB_RT_FLAME_FX", 1);
++        s.raise_carried = EnvInt("BB_RT_RAISE_CARRIED", 1);
++        s.fx_flicker = std::clamp(EnvFloat("BB_RT_EMITTER_FLICKER", 2.5f), 0.0f, 8.0f);
++        s.fx_flicker_avg = std::clamp(EnvFloat("BB_RT_EMITTER_FLICKER_AVG", 0.02f), 0.001f, 1.0f);
++        s.fx_flicker_smooth = std::clamp(EnvFloat("BB_RT_EMITTER_FLICKER_SMOOTH", 0.1f), 0.01f, 1.0f);
++        s.fx_steady = std::clamp(EnvFloat("BB_RT_EMITTER_STEADY_FLICKER", 0.35f), 0.0f, 1.0f);
++        s.fx_steady_dev = std::clamp(EnvFloat("BB_RT_EMITTER_STEADY_DEV", 0.05f), 0.0f, 1.0f);
++        s.fx_big_flicker = std::clamp(EnvFloat("BB_RT_EMITTER_BIG_FLICKER", 0.5f), 0.0f, 4.0f);
++        s.fx_big_fast = std::clamp(EnvFloat("BB_RT_EMITTER_BIG_FAST", 0.5f), 0.0f, 4.0f);
++        s.fx_big_gain = std::clamp(EnvFloat("BB_RT_EMITTER_BIG_GAIN", 1.5f), 0.0f, 8.0f);
++        s.fx_bright = std::clamp(EnvFloat("BB_RT_EMITTER_BRIGHT", 2.0f), 0.0f, 100.0f);
++        s.fx_sway = std::clamp(EnvFloat("BB_RT_EMITTER_SWAY", 0.15f), 0.0f, 0.5f);
++        s.fx_fixed_sway = std::clamp(EnvFloat("BB_RT_FIXED_SWAY", 0.015f), 0.0f, 0.5f);
++        s.fx_candle_rmax = std::clamp(EnvFloat("BB_RT_CANDLE_RMAX", 3.0f), 0.0f, 100.0f);
++        s.fx_lamp_rmin = std::clamp(EnvFloat("BB_RT_LAMP_RMIN", 1.0f), 0.0f, 100.0f);
++        s.fx_lamp_rmax = std::clamp(EnvFloat("BB_RT_LAMP_RMAX", 6.0f), 0.0f, 100.0f);
++        s.fx_fire_lift = std::clamp(EnvFloat("BB_RT_FIRE_LIFT", 0.5f), 0.0f, 3.0f);
++        s.fx_fire_rmin = std::clamp(EnvFloat("BB_RT_FIRE_LIFT_RMIN", 10.0f), 0.0f, 100.0f);
++        RtLog("Ray tracing: flames %s (BB_RT_FLAME_FX): flicker x%.2f (steady ones %.2f), sway %.3f m "
++                    "(fixed %.3f m), big fires x%.2f, fire pits lifted %.2f m\n",
++                    s.flame_fx ? "as bloodborne-pc-path-tracing" : "as the game", s.fx_flicker, s.fx_steady,
++                    s.fx_sway, s.fx_fixed_sway, s.fx_big_gain, s.fx_fire_lift);
++        if (s.checkpoint_gain > 1.0f)
++            RtLog("Ray tracing: checkpoint lamps %.2fx brighter, real sources (BB_RT_CHECKPOINT_GAIN)\n",
++                        s.checkpoint_gain);
++        if (s.lantern_gain != 1.0f)
++            RtLog("Ray tracing: checkpoint and wall lanterns %.2fx brighter again (BB_RT_LANTERN_GAIN)\n",
++                        s.lantern_gain);
++        RtLog("Ray tracing: lamps raised to a colour sum of %.2f (BB_RT_FILL_LAMP_MIN; 0: off; as "
++                    "bloodborne-pc-path-tracing's LampFloor)\n",
++                    s.lantern_min);
+         s.player_light = std::clamp(EnvFloat("BB_RT_PLAYER_LIGHT", 0.15f), 0.0f, 1.0f);
+         s.direct = EnvInt("BB_RT_DIRECT", look ? 1 : 0);
+         s.compare = EnvInt("BB_RT_COMPARE", 0);
+@@ -3277,14 +3806,14 @@ bool Ready(void* device_handle) {
+         s.moon_haze_g = std::clamp(EnvFloat("BB_RT_MOON_HAZE_G", 0.5f), -0.9f, 0.9f);
+         s.moon_haze_dist = std::clamp(EnvFloat("BB_RT_MOON_HAZE_DIST", 40.0f), 1.0f, 200.0f);
+         s.moon_haze_open = std::clamp(EnvFloat("BB_RT_MOON_HAZE_OPEN", 8.0f), 0.5f, 300.0f);
+-        s.moon_haze_steps = std::clamp(EnvInt("BB_RT_MOON_HAZE_STEPS", 12), 1, 64);
+-        s.window_haze_steps = std::clamp(EnvInt("BB_RT_WINDOW_HAZE_STEPS", 8), 1, 64);
++        s.moon_haze_steps = std::clamp(EnvInt("BB_RT_MOON_HAZE_STEPS", 4), 1, 64);
++        s.window_haze_steps = std::clamp(EnvInt("BB_RT_WINDOW_HAZE_STEPS", 4), 1, 64);
+         s.window_beyond = std::clamp(EnvFloat("BB_RT_WINDOW_BEYOND", 1.5f), 0.0f, 50.0f);
+         s.sky_lum = std::max(0.0f, EnvFloat("BB_RT_SKY_LUM", 0.005f));
+         s.flame_dim_fill = EnvInt("BB_RT_FLAME_DIM_FILL", 0);
+         s.local_gain = std::max(0.0f, EnvFloat("BB_RT_LOCAL_GAIN", 1.0f));
+         s.fog_veil = std::clamp(EnvFloat("BB_RT_FOG_VEIL", 1.0f), 0.0f, 2.0f);
+-        std::printf("Ray tracing: direct lighting %s (source %.2f R, core %.2f, reach %.1f R, gain %.2f, specular %.2f, wrap %.2f, size %.3f R)\n",
++        RtLog("Ray tracing: direct lighting %s (source %.2f R, core %.2f, reach %.1f R, gain %.2f, specular %.2f, wrap %.2f, size %.3f R)\n",
+                     s.direct ? "ours" : "the game's", s.dl_src, s.dl_core, s.dl_range, s.dl_gain, s.dl_spec,
+                     s.dl_wrap, s.dl_size);
+         if (const char* pp = std::getenv("BB_RT_PROBE_PX"); pp && std::sscanf(pp, "%d,%d", &s.probe_x, &s.probe_y) != 2) {
+@@ -3299,7 +3828,9 @@ bool Ready(void* device_handle) {
+         s.ae_hold = std::clamp(EnvFloat("BB_RT_AE_HOLD", 0.25f), 0.0f, 2.0f);
+         s.refl_split = EnvInt("BB_RT_REFLECT_SPLIT", 0);
+         s.fog_shaft = std::clamp(EnvFloat("BB_RT_FOG_SHAFT", 0.6f), 0.0f, 1.0f);
+-        s.refl_min_gloss = EnvFloat("BB_RT_REFLECT_MIN_GLOSS", 0.45f);
++        // Traced reflections from gloss 0.6 (roughness 0.4) up, as bloodborne-pc-path-tracing's
++        // "Forest reflections: rough cutoff 0.4" (0.6 -> 0.4 halved its reflect pass, 6.2 -> 3.1 ms).
++        s.refl_min_gloss = EnvFloat("BB_RT_REFLECT_MIN_GLOSS", 0.6f);
+         s.refl_strength = std::clamp(EnvFloat("BB_RT_REFLECT_STRENGTH", 1.0f), 0.0f, 1.0f);
+         s.ambient_spec = std::max(0.0f, EnvFloat("BB_RT_AMBIENT_SPEC", drama ? 0.5f : 1.0f));
+         s.moon = EnvInt("BB_RT_MOON", 1);
+@@ -3309,7 +3840,7 @@ bool Ready(void* device_handle) {
+         s.shadow_bias = EnvFloat("BB_RT_SHADOW_BIAS", 0.03f);
+         s.light_clear = EnvFloat("BB_RT_LIGHT_CLEAR", 0.5f);
+         s.shadow_strength = std::clamp(EnvFloat("BB_RT_SHADOW_STRENGTH", 1.0f), 0.0f, 1.0f);
+-        std::printf("Ray tracing: on (Metal, %s): debug view %d, GI %s (strength %.2f, %d spp, "
++        RtLog("Ray tracing: on (Metal, %s): debug view %d, GI %s (strength %.2f, %d spp, "
+                     "history %.0f, sky %.2f), light shadows %s (%d rays, 1/%d resolution, bias %.3f, "
+                     "clear %.2f, strength %.2f), moon %s, ambient %.2f (reflections %.2f), GPU timing "
+                     "%s, y %s\n",
+@@ -3352,7 +3883,7 @@ static void ApplyShotSettings(State& s, int index) {
+         }
+         all = all.substr(semi + 1);
+     }
+-    std::printf("Ray tracing: settings for capture %d: %s\n", index + 1, group.c_str());
++    RtLog("Ray tracing: settings for capture %d: %s\n", index + 1, group.c_str());
+     size_t at = 0;
+     while (at < group.size()) {
+         size_t comma = group.find(',', at);
+@@ -3423,13 +3954,48 @@ static void ApplyShotSettings(State& s, int index) {
+         else if (k == "FOG") s.fog_shafts = int(v);
+         else if (k == "GI") s.gi_on = int(v);
+         else if (k == "REFLECT") s.reflections = int(v);
+-        else std::printf("Ray tracing: unknown shot setting %s\n", k.c_str());
++        else RtLog("Ray tracing: unknown shot setting %s\n", k.c_str());
+     }
+ }
+ 
+ void FrameStart() {
+     State& s = St();
+     std::scoped_lock lock{s.mutex};
++    {
++        // Frame pacing: the time since the last frame's start, into the 300-frame line; a
++        // slow stretch (30 frames averaging over 50 ms) gets a line of its own, at most every 3 s,
++        // with the last frame's scene and each pass's GPU time.
++        const auto now = std::chrono::steady_clock::now();
++        if (!s.frame_clock_valid) {
++            s.start_clock = s.slow_clock = now;
++        } else if (!s.paused.load(std::memory_order_relaxed)) {
++            const double ms = std::chrono::duration<double, std::milli>(now - s.frame_clock).count();
++            s.ft_sum += ms;
++            s.ft_max = std::max(s.ft_max, ms);
++            ++s.ft_count;
++            if (ms > 50.0) ++s.ft_slow;
++            if (ms > 100.0) ++s.ft_very_slow;
++            s.ft_window[s.ft_window_pos] = ms;
++            s.ft_window_pos = (s.ft_window_pos + 1) % 30;
++            s.ft_window_n = std::min(s.ft_window_n + 1, 30u);
++            double sum = 0;
++            for (uint32_t i = 0; i < s.ft_window_n; ++i) sum += s.ft_window[i];
++            const double mean = sum / double(s.ft_window_n);
++            if (s.ft_window_n == 30 && mean > 50.0 &&
++                std::chrono::duration<double>(now - s.slow_clock).count() > 3.0) {
++                s.slow_clock = now;
++                const double* g = s.gpu_last;
++                RtLog("Ray tracing: slow at %.0f s: 30 frames at %.1f ms (%.0f FPS); last frame %u lights, "
++                            "%u instances, %u dynamic (%u refitted), %u built; GPU ms convert %.2f, BLAS %.2f, "
++                            "TLAS %.2f, shadows %.2f, composite %.2f, reflections %.2f, GI %.2f, fog %.2f, post %.2f\n",
++                            std::chrono::duration<double>(now - s.start_clock).count(), mean, 1000.0 / mean,
++                            s.dbg_light_count, s.last_instances, s.last_dynamic, s.last_refitted, s.last_built,
++                            g[0], g[1], g[2], g[6], g[7], g[8], g[3], g[4], g[5]);
++            }
++        }
++        s.frame_clock = now;
++        s.frame_clock_valid = true;
++    }
+     if (s.ok && !s.shots_started) {
+         s.shots_started = true;
+         ApplyShotSettings(s, 0);
+@@ -3469,11 +4035,135 @@ void SetAlbedo(void* texture, bool logical_srgb) {
+ }
+ 
+ namespace {
++/// BB_RT_PICK: the per-light counts of ring slot `ring` (that frame is done), the lights reaching
++/// the most pixels first, then cleared. True if anything was logged.
++bool PickLights(State& s, uint32_t ring, float* slot) {
++    auto* lc = reinterpret_cast<uint32_t*>(slot + 256);
++    const auto& info = s.pick_lights[ring];
++    struct Row {
++        uint32_t i, reach, traced, blocked, untraced;
++    };
++    std::vector<Row> rows;
++    for (uint32_t i = 0; i < 256; ++i) {
++        if (lc[i * 4] || lc[i * 4 + 1] || lc[i * 4 + 3]) rows.push_back({i, lc[i * 4], lc[i * 4 + 1], lc[i * 4 + 2], lc[i * 4 + 3]});
++    }
++    std::memset(lc, 0, 256 * 4 * 4);
++    // Rays each instance blocked, by key (instance i: the TLAS order of that frame); the keys whose
++    // count jumped since the last frame logged, and whether they were in that frame's TLAS.
++    auto* ic = reinterpret_cast<uint32_t*>(slot + 256 + 1024);
++    const auto& insts = s.pick_inst[ring];
++    std::unordered_map<uint64_t, uint32_t> blocks;
++    std::unordered_map<uint64_t, size_t> where;
++    for (size_t i = 0; i < insts.size(); ++i) where.emplace(insts[i].key, i);
++    for (uint32_t i = 0; i < 4096 && i < insts.size(); ++i) {
++        if (ic[i]) blocks[insts[i].key] += ic[i];
++    }
++    std::memset(ic, 0, 4096 * 4);
++        std::memset(lc, 0, 256 * 4 * 4);
++    if (rows.empty()) return false;
++    std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.reach > b.reach; });
++    RtLog("Ray tracing: pick lights frame %u: %zu lights reach the screen (pixels reached, traced, blocked, untraced)\n",
++          s.frame - Ring, rows.size());
++    {
++        static const char* const kinds[] = {"cached", "new", "refit", "dyn-kept", "kept-out-of-view"};
++        std::vector<std::pair<uint64_t, std::pair<uint32_t, uint32_t>>> jumps;
++        for (const auto& [k, n] : blocks) {
++            auto it = s.pick_prev_blocks.find(k);
++            const uint32_t was = it == s.pick_prev_blocks.end() ? 0u : it->second;
++            if (std::max(n, was) >= 300 && (n > was ? n - was : was - n) >= 300) jumps.push_back({k, {was, n}});
++        }
++        for (const auto& [k, was] : s.pick_prev_blocks) {
++            if (!blocks.count(k) && was >= 300) jumps.push_back({k, {was, 0u}});
++        }
++        for (const auto& [k, c] : jumps) {
++            auto w = where.find(k);
++            if (w == where.end()) {
++                RtLog("  blocks %016llx: %u -> %u, NOT in this frame's TLAS\n", (unsigned long long)k, c.first, c.second);
++            } else {
++                const auto& p = insts[w->second];
++                RtLog("  blocks %016llx: %u -> %u, in the TLAS as #%zu ps %016llx %s built %u mask %u%s%s\n", (unsigned long long)k,
++                      c.first, c.second, w->second, (unsigned long long)p.ps, kinds[std::min(p.kind, 4u)], p.built, p.mask,
++                      p.alpha ? " alpha" : "", p.uvs ? " uvs" : "");
++            }
++        }
++        if ((s.frame % 30) == 0) {
++            std::vector<std::pair<uint32_t, uint64_t>> top;
++            for (const auto& [k, n] : blocks) top.push_back({n, k});
++            std::sort(top.rbegin(), top.rend());
++            for (size_t i = 0; i < std::min<size_t>(top.size(), 6); ++i) {
++                RtLog("  top blocker %016llx: %u rays\n", (unsigned long long)top[i].second, top[i].first);
++            }
++        }
++        s.pick_prev_blocks = std::move(blocks);
++    }
++    for (size_t k = 0; k < std::min<size_t>(rows.size(), 8); ++k) {
++        const Row& w = rows[k];
++        if (w.i < info.size()) {
++            const auto& l = info[w.i];
++            RtLog("  light %3u col %6.2f %6.2f %6.2f R %5.1f kind %u lamp %.2f world %8.2f %8.2f %8.2f: %7u %7u %7u %7u\n", w.i,
++                  l.col[0], l.col[1], l.col[2], l.range, l.kind, l.lamp, l.w[0], l.w[1], l.w[2], w.reach, w.traced, w.blocked,
++                  w.untraced);
++        } else {
++            RtLog("  light %3u (?): %7u %7u %7u %7u\n", w.i, w.reach, w.traced, w.blocked, w.untraced);
++        }
++    }
++    return true;
++}
++
++/// BB_RT_PICK: the record ring slot `ring` holds (its frame is done, frames in flight < Ring), with
++/// what each blocking instance was. One line for the pixel, one per light traced there.
++void PickLog(State& s, uint32_t ring) {
++    if (!s.pick_buf || s.pick_logged >= s.pick_frames) return;
++    float* r = static_cast<float*>(s.pick_buf.contents) + ring * PickSlot;
++    bool printed = PickLights(s, ring, r);
++    if (r[0] != 1.0f) {
++        if (printed) ++s.pick_logged;
++        return;
++    }
++    r[0] = 0.0f;
++    ++s.pick_logged;
++    const auto& insts = s.pick_inst[ring];
++    static const char* const kinds[] = {"cached", "new", "refit", "dyn-kept", "kept-out-of-view"};
++    const auto inst = [&](float id) -> std::string {
++        if (id < 0.0f) return id < -1.5f ? "-" : "none";
++        const size_t i = size_t(id);
++        char b[200];
++        if (i >= insts.size()) {
++            std::snprintf(b, sizeof(b), "#%zu (?)", i);
++        } else {
++            const auto& p = insts[i];
++            std::snprintf(b, sizeof(b), "#%zu key %016llx ps %016llx %s built %u mask %u%s%s", i,
++                          (unsigned long long)p.key, (unsigned long long)p.ps, kinds[std::min(p.kind, 4u)],
++                          p.built, p.mask, p.alpha ? " alpha" : "", p.uvs ? " uvs" : "");
++        }
++        return b;
++    };
++    const int picked = int(r[9]);
++    RtLog("Ray tracing: pick frame %.0f pixel %.0f,%.0f: p %.3f %.3f %.3f n %+.2f %+.2f %+.2f (%s) depth %.6f, %.0f tile lights, %d picked, "
++          "sum %.4f lit %.4f r %.3f\n",
++          r[1], r[14], r[15], r[2], r[3], r[4], r[5], r[6], r[7], r[250] != 0.0f ? "G-buffer normal" : "depth normal", r[10], r[8], picked, r[11], r[12], r[13]);
++    for (int k = 0; k < std::min(picked, 8); ++k) {
++        const float* o = r + 16 + k * 28;
++        if (o[2] != 0.0f) {
++            RtLog("  light %.0f weight %.4f: under the minimum share, untraced\n", o[0], o[1]);
++            continue;
++        }
++        RtLog("  light %.0f at %.3f %.3f %.3f col %.2f %.2f %.2f R %.1f weight %.4f size %.3f clear %.2f | ray from %.3f %.3f %.3f "
++              "dir %+.3f %+.3f %+.3f len %.3f | %s by %s at %.3f | alpha %.0f sampled %.0f rejected (first %s) | candidates %.0f | "
++              "any mask: %s at %.3f\n",
++              o[0], o[3], o[4], o[5], o[6], o[7], o[8], o[9], o[1], o[18], o[17], o[10], o[11], o[12], o[13], o[14], o[15], o[16],
++              o[19] > 0.5f ? "BLOCKED" : o[19] < -1.5f ? "not traced (len <= 0)" : "lit", inst(o[20]).c_str(), o[21], o[22], o[23],
++              inst(o[24]).c_str(), o[27], inst(o[25]).c_str(), o[26]);
++    }
++}
++
+ /// The frame's view positions, BLASes (the cache) and TLAS into f.command_buffer: once a frame,
+ /// at the light pass (EndLights) or else at the end (Encode). Locked by the caller.
+ bool BuildScene(State& s, const Frame& f, std::string& error) {
+     {
+         const auto cpu_start = std::chrono::steady_clock::now();
++        const uint64_t refits_before = s.stat_refitted;
++        if (s.pick_at > 0.0f) PickLog(s, s.frame % Ring);
+         id<MTLCommandBuffer> cmd = (__bridge id<MTLCommandBuffer>)f.command_buffer;
+         id<MTLBuffer> positions = (__bridge id<MTLBuffer>)f.positions;
+         if (!cmd || !positions) {
+@@ -3504,6 +4194,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+         }
+         const uint64_t view_needed = (uint64_t(Pad) + f.positions_count) * 16;
+         if (!s.view || s.view_bytes < view_needed) {
++            Bury(s, s.view);
+             s.view = [s.device newBufferWithLength:view_needed options:MTLResourceStorageModePrivate];
+             s.view_bytes = view_needed;
+             s.view.label = @"bbnr rt view positions";
+@@ -3543,6 +4234,22 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+         const uint32_t ring = s.frame % Ring;
+         uint64_t triangles = 0, skipped = 0, built_tris = 0, built_count = 0, dynamic_count = 0,
+                  refreshed = 0, misses = 0;
++        // BB_RT_DYN_NEAR / FAR: the distances measured Ring frames ago (that frame is done).
++        const bool dyn_skip = s.p_dynprobe && (s.dyn_near > 0.0f || s.dyn_far > 0.0f);
++        if (dyn_skip && s.dyn_probe_out[ring] && !s.dyn_probe_keys[ring].empty()) {
++            const float* pv = static_cast<const float*>(s.dyn_probe_out[ring].contents);
++            const auto& keys = s.dyn_probe_keys[ring];
++            for (size_t i = 0; i < keys.size(); ++i) {
++                auto it = s.cache.find(keys[i]);
++                if (it == s.cache.end()) continue;
++                const float x = pv[i * 4], y = pv[i * 4 + 1], z = pv[i * 4 + 2];
++                const float d2 = x * x + y * y + z * z;
++                it->second.dyn_dist = std::isfinite(d2) ? std::sqrt(d2) : -1.0f;
++            }
++        }
++        if (dyn_skip) s.dyn_probe_keys[ring].clear();
++        std::vector<uint64_t> probe_keys;
++        std::vector<uint32_t> probe_idx;
+         struct Build {
+             id<MTLAccelerationStructure> target;
+             MTLPrimitiveAccelerationStructureDescriptor* desc;
+@@ -3560,6 +4267,8 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+             uint32_t channel = 3;
+             uint64_t ps = 0; ///< the draw's pixel shader
+             uint64_t key = 0; ///< the draw's identity across frames
++            uint32_t kind = 0; ///< BB_RT_PICK: 0 cached static, 1 built this frame, 2 animated or repeated (refit or built), 3 animated kept from an earlier frame, 4 kept out of view
++            uint32_t built = 0; ///< BB_RT_PICK: the frame its structure was built
+         };
+         struct Gather {
+             id<MTLBuffer> index;
+@@ -3578,6 +4287,20 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+         std::unordered_map<uint64_t, uint32_t> occurrences;
+         for (const Draw& d : s.draws) ++occurrences[d.key];
+         int64_t refresh_budget = s.refresh_tris;
++        // BB_RT_REBUILD_BUDGET: triangles of full builds this frame (refits are free). The first
++        // full build always fits, so a draw larger than the budget still builds.
++        int64_t build_budget = s.rebuild_budget > 0 ? s.rebuild_budget : INT64_MAX;
++        bool built_any = false;
++        const auto fits = [&](uint32_t t) { return !built_any || int64_t(t) <= build_budget; };
++        const auto spend = [&](uint32_t t) {
++            build_budget -= int64_t(t);
++            built_any = true;
++        };
++        // BB_RT_OCCURRENCE_KEY: the n-th draw of a key in the frame has its own entry. Copies of one
++        // key used to share an entry: an animated model drawn twice a frame took two refit slots
++        // a frame, ran out of slots and was built in full (~110 a frame at the Central Yharnam
++        // bonfire mob). The draws are sorted, so the copies of a key are in submission order.
++        std::unordered_map<uint64_t, uint32_t> occ_seen;
+         const auto new_blas = [&](uint64_t bytes) -> id<MTLAccelerationStructure> {
+             id<MTLAccelerationStructure> a = [s.device newAccelerationStructureWithSize:bytes];
+             if (a) s.cache_bytes += bytes;
+@@ -3589,6 +4312,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+             s.retired.emplace_back(s.frame, a);
+         };
+         for (const Draw& d : s.draws) {
++            const uint32_t occ = s.occ_key ? occ_seen[d.key]++ : 0u;
+             id<MTLBuffer> index = (__bridge id<MTLBuffer>)d.index_buffer;
+             if (!index || d.index_count < 3 || (d.index_size != 2 && d.index_size != 4) ||
+                 d.index_offset % d.index_size != 0 ||
+@@ -3620,7 +4344,8 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+                     [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+                 desc.geometryDescriptors = @[ g ];
+                 triangles += tris;
+-                const uint64_t key = d.key ^ (uint64_t(k + 1) * 0x9E3779B97F4A7C15ull);
++                const uint64_t key = d.key ^ (uint64_t(k + 1) * 0x9E3779B97F4A7C15ull) ^
++                                     (uint64_t(occ) * 0xC2B2AE3D27D4EB4Full);
+                 const bool dynamic = !s.blas_cache || d.dynamic || occurrences[d.key] > 1 ||
+                                      !f.camera_valid;
+                 State::Entry& e = s.cache[key];
+@@ -3670,50 +4395,167 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+                                  MTLAccelerationStructureUsageRefit;
+                     const MTLAccelerationStructureSizes sz =
+                         [s.device accelerationStructureSizesWithDescriptor:desc];
+-                    const uint32_t last = (ring + Ring - 1) % Ring;
+-                    if (!e.dyn[ring] || e.dyn_bytes[ring] < sz.accelerationStructureSize) {
+-                        retire(e.dyn[ring]);
++                    // BB_RT_DYN_NEAR / FAR: a skinned draw (drawn once) far from the camera keeps
++                    // its newest structure for 2 or 4 frames, placed by the camera's motion since
++                    // it was made, instead of a refit every frame. Its shadow lags its pose by up
++                    // to 1 or 3 frames.
++                    const bool skinned_once = dyn_skip && d.dynamic && occurrences[d.key] == 1 && f.camera_valid;
++                    if (skinned_once) {
++                        probe_keys.push_back(key);
++                        probe_idx.push_back(uint32_t(first));
++                    }
++                    const int cur = e.dyn_cur;
++                    const bool cur_ok = cur >= 0 && e.dyn[cur] && e.dyn_tris == tris && e.dyn_view_ok &&
++                                        s.frame > e.dyn_frame[cur];
++                    uint32_t period = 1;
++                    if (skinned_once && e.dyn_dist >= 0.0f) {
++                        if (s.dyn_far > 0.0f && e.dyn_dist >= s.dyn_far) {
++                            period = 4;
++                        } else if (s.dyn_near > 0.0f && e.dyn_dist >= s.dyn_near) {
++                            period = 2;
++                        }
++                    }
++                    bool keep = period > 1 && cur_ok && s.frame - e.dyn_frame[cur] < period;
++                    // Over the rebuild budget, a full build waits: the periodic one refits once
++                    // more, one with a structure of the same triangles keeps it a frame, and one
++                    // with none is left out this frame (retried next frame).
++                    bool budget_refit = false;
++                    if (!keep) {
++                        const bool can_refit = cur >= 0 && e.dyn[cur] && e.dyn_cur == cur &&
++                                               s.frame - e.dyn_frame[cur] <= 8 && e.dyn_tris == tris;
++                        const bool periodic = s.frame - e.dyn_built >= uint32_t(s.dyn_rebuild);
++                        if ((!can_refit || periodic) && !fits(tris)) {
++                            if (can_refit) {
++                                budget_refit = true;
++                                ++s.stat_budget_refits;
++                            } else if (cur_ok) {
++                                keep = true;
++                                ++s.stat_held;
++                            } else {
++                                ++s.stat_deferred;
++                                continue;
++                            }
++                        }
++                    }
++                    // The slot to make it in: one no frame in flight still places.
++                    int dst = -1;
++                    if (!keep) {
++                        for (uint32_t k = 0; k < Ring; ++k) {
++                            const uint32_t sl = (ring + k) % Ring;
++                            if (int(sl) == cur) continue;
++                            if (!e.dyn[sl] || e.dyn_use[sl] + Ring <= s.frame) {
++                                dst = int(sl);
++                                break;
++                            }
++                        }
++                        if (dst < 0) {
++                            if (skinned_once && cur_ok) {
++                                keep = true; // every other slot is still in flight
++                            } else {
++                                dst = int(ring);
++                            }
++                        }
++                    }
++                    if (keep) {
++                        Inst in{e.dyn[cur], {}};
++                        in.ps = d.ps_hash;
++                        in.key = d.key;
++                        set_alpha(in, e);
++                        // view_now * inv_view of the frame the structure was made in.
++                        const float* v = f.view;
++                        const float* w = e.dyn_inv_view;
++                        for (int r = 0; r < 3; ++r) {
++                            for (int c = 0; c < 4; ++c) {
++                                float sum = c == 3 ? v[r * 4 + 3] : 0.0f;
++                                for (int q = 0; q < 3; ++q) sum += v[r * 4 + q] * w[q * 4 + c];
++                                in.t[r * 4 + c] = sum;
++                            }
++                        }
++                        e.dyn_use[cur] = s.frame;
++                        ++dynamic_count;
++                        ++s.stat_dyn_reused;
++                        ++s.stat_skinned;
++                        s.dyn_blas_now.insert((__bridge void*)e.dyn[cur]);
++                        if (s.skin_mask >= 0) in.mask = uint32_t(s.skin_mask);
++                        in.kind = 3;
++                        in.built = e.dyn_frame[cur];
++                        insts.push_back(in);
++                        continue;
++                    }
++                    if (!e.dyn[dst] || e.dyn_bytes[dst] < sz.accelerationStructureSize) {
++                        retire(e.dyn[dst]);
+                         const uint64_t bytes = sz.accelerationStructureSize + sz.accelerationStructureSize / 4;
+-                        e.dyn[ring] = new_blas(bytes);
+-                        e.dyn_bytes[ring] = e.dyn[ring] ? bytes : 0;
++                        e.dyn[dst] = new_blas(bytes);
++                        e.dyn_bytes[dst] = e.dyn[dst] ? bytes : 0;
++                        if (cur == dst) e.dyn_cur = -1;
+                     }
+-                    if (!e.dyn[ring]) {
++                    if (!e.dyn[dst]) {
+                         ++skipped;
+                         continue;
+                     }
+-                    const bool refit = e.dyn[last] && e.dyn_frame[last] + 1 == s.frame &&
+-                                       e.dyn_tris == tris &&
+-                                       s.frame - e.dyn_built < uint32_t(s.dyn_rebuild) &&
+-                                       e.dyn_bytes[ring] >= e.dyn_bytes[last];
+-                    builds.push_back({e.dyn[ring], desc, scratch_used, refit ? e.dyn[last] : nil});
++                    // Refitted from the newest structure (the last frame's, or a kept one's).
++                    const bool refit = cur >= 0 && cur != dst && e.dyn[cur] && e.dyn_cur == cur &&
++                                       s.frame - e.dyn_frame[cur] <= 8 && e.dyn_tris == tris &&
++                                       (budget_refit || s.frame - e.dyn_built < uint32_t(s.dyn_rebuild)) &&
++                                       e.dyn_bytes[dst] >= e.dyn_bytes[cur];
++                    builds.push_back({e.dyn[dst], desc, scratch_used, refit ? e.dyn[cur] : nil});
+                     scratch_used = align(scratch_used + (refit ? sz.refitScratchBufferSize
+                                                                 : sz.buildScratchBufferSize));
+                     if (refit) {
+                         ++s.stat_refitted;
+                     } else {
+-                        e.dyn_built = s.frame;
++                        // Why a full build: no structure to refit from, another triangle count,
++                        // the last one too old, the periodic rebuild, or the slot (same or smaller).
++                        const int why = cur < 0 || !e.dyn[cur] || e.dyn_cur != cur ? 0
++                                        : e.dyn_tris != tris                          ? 1
++                                        : s.frame - e.dyn_frame[cur] > 8              ? 2
++                                        : s.frame - e.dyn_built >= uint32_t(s.dyn_rebuild) ? 3
++                                                                                      : 4;
++                        ++s.stat_dyn_full[why];
++                        const bool first_build = e.dyn_built == 0;
++                        if (why == 0 && first_build) ++s.stat_dyn_first;
++                        // BB_RT_REFIT_STAGGER: an entry's first build starts its rebuild count at a
++                        // phase from its key, so models that appear together (an area's first
++                        // frame) do not all rebuild on the same frame every BB_RT_DYN_REBUILD
++                        // frames (bloodborne-pc-path-tracing's RefitPhase: 120 -> at most 2).
++                        const uint32_t phase = s.refit_stagger && first_build
++                                                   ? uint32_t((key >> 17) % uint64_t(s.dyn_rebuild)) : 0u;
++                        e.dyn_built = s.frame - phase;
++                        if (e.dyn_built == 0) e.dyn_built = 1;
+                         built_tris += tris;
+                         ++built_count;
++                        spend(tris);
+                     }
+                     e.dyn_tris = tris;
+-                    e.dyn_frame[ring] = s.frame;
++                    e.dyn_frame[dst] = s.frame;
++                    e.dyn_use[dst] = s.frame;
++                    e.dyn_cur = dst;
++                    e.dyn_view_ok = f.camera_valid;
++                    std::copy(f.inv_view, f.inv_view + 12, e.dyn_inv_view);
+                     ++dynamic_count;
+                     if (d.dynamic) ++s.stat_skinned; else ++s.stat_repeated;
+-                    Inst in{e.dyn[ring], {}};
++                    Inst in{e.dyn[dst], {}};
+                     in.ps = d.ps_hash;
+                     in.key = d.key;
+                     std::copy(identity, identity + 12, in.t);
+                     set_alpha(in, e);
+-                    s.dyn_blas_now.insert((__bridge void*)e.dyn[ring]);
++                    s.dyn_blas_now.insert((__bridge void*)e.dyn[dst]);
+                     // Tests: BB_RT_SKIN_MASK / BB_RT_DYN_MASK set skinned / other dynamic instances'
+                     // ray mask (0: in no ray).
+                     if (d.dynamic && s.skin_mask >= 0) in.mask = uint32_t(s.skin_mask);
+                     if (!d.dynamic && s.dyn_mask >= 0) in.mask = uint32_t(s.dyn_mask);
++                    in.kind = 2;
++                    in.built = e.dyn_built;
+                     insts.push_back(in);
+                     continue;
+                 }
+                 const bool stale = e.blas && s.frame - e.built_frame > uint32_t(s.refresh_frames) &&
+-                                   refresh_budget >= int64_t(tris);
++                                   refresh_budget >= int64_t(tris) && fits(tris);
++                if ((!e.blas || e.triangles != tris) && !fits(tris)) {
++                    // Over the rebuild budget with nothing usable: left out this frame.
++                    ++s.stat_deferred;
++                    continue;
++                }
+                 if (!e.blas || e.triangles != tris || stale) {
+                     const MTLAccelerationStructureSizes sz =
+                         [s.device accelerationStructureSizesWithDescriptor:desc];
+@@ -3737,12 +4579,15 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+                     scratch_used = align(scratch_used + sz.buildScratchBufferSize);
+                     built_tris += tris;
+                     ++built_count;
++                    spend(tris);
+                     Inst in{blas, {}};
+                     in.ps = d.ps_hash;
+                     in.key = d.key;
+                     std::copy(identity, identity + 12, in.t);
+                     set_alpha(in, e);
+                     remember(e, in);
++                    in.kind = 1;
++                    in.built = s.frame;
+                     insts.push_back(in);
+                 } else {
+                     // view_now * inv_view_built: the built frame's view space to this frame's.
+@@ -3751,6 +4596,8 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+                     in.key = d.key;
+                     set_alpha(in, e);
+                     remember(e, in);
++                    in.kind = 0;
++                    in.built = e.built_frame;
+                     const float* v = f.view;
+                     const float* w = e.inv_view;
+                     for (int r = 0; r < 3; ++r) {
+@@ -3782,6 +4629,8 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+                     in.channel = e.inst_channel;
+                 }
+                 if (in.tex && !in.uvs) in.tex = nil;
++                in.kind = 4;
++                in.built = e.built_frame;
+                 const float* v = f.view;
+                 const float* w = e.inv_view;
+                 for (int r = 0; r < 3; ++r) {
+@@ -3812,9 +4661,30 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+                     ++it;
+                 }
+             }
++            // BB_RT_BLAS_MB: over the cap, the least recently drawn entries go (never one drawn
++            // this frame) until the cache is under 75 % of it (bloodborne-pc-path-tracing's pool).
++            if (s.blas_cap > 0 && s.cache_bytes > s.blas_cap) {
++                std::vector<std::pair<uint32_t, uint64_t>> order;
++                order.reserve(s.cache.size());
++                for (const auto& [k, e] : s.cache) {
++                    if (e.used_frame != s.frame) order.emplace_back(e.used_frame, k);
++                }
++                std::sort(order.begin(), order.end());
++                const uint64_t target = s.blas_cap / 4 * 3;
++                for (const auto& [used, k] : order) {
++                    if (s.cache_bytes <= target) break;
++                    auto it = s.cache.find(k);
++                    if (it->second.uvs) s.retired_uvs.emplace_back(s.frame, it->second.uvs);
++                    retire(it->second.blas);
++                    for (auto& a : it->second.dyn) retire(a);
++                    s.cache.erase(it);
++                    ++s.stat_capped;
++                }
++            }
+         }
+-        std::erase_if(s.retired, [&](const auto& r) { return s.frame - r.first > Ring + 2; });
+-        std::erase_if(s.retired_uvs, [&](const auto& r) { return s.frame - r.first > Ring + 2; });
++        std::erase_if(s.retired, [&](const auto& r) { return s.frame - r.first > KeepFrames; });
++        std::erase_if(s.retired_uvs, [&](const auto& r) { return s.frame - r.first > KeepFrames; });
++        std::erase_if(s.graveyard, [&](const auto& r) { return s.frame - r.first > KeepFrames; });
+         {
+             // Diagnostics: keys new or gone since the last frame.
+             std::unordered_map<uint64_t, int> last;
+@@ -3844,6 +4714,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+         const uint64_t inst_bytes = insts.size() * sizeof(MTLAccelerationStructureInstanceDescriptor);
+         if (!s.instances[ring] || s.instance_bytes[ring] < inst_bytes) {
+             const uint64_t bytes = inst_bytes * 2;
++            Bury(s, s.instances[ring]);
+             s.instances[ring] = [s.device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+             s.instance_bytes[ring] = bytes;
+         }
+@@ -3874,6 +4745,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+         {
+             const uint64_t rec_bytes = std::max<uint64_t>(insts.size(), 1) * sizeof(InstRec);
+             if (!s.inst_recs[ring] || s.inst_rec_bytes[ring] < rec_bytes) {
++                Bury(s, s.inst_recs[ring]);
+                 s.inst_recs[ring] = [s.device newBufferWithLength:rec_bytes * 2 options:MTLResourceStorageModeShared];
+                 s.inst_rec_bytes[ring] = s.inst_recs[ring] ? rec_bytes * 2 : 0;
+             }
+@@ -3931,6 +4803,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+             s.stat_alpha_textures += table.size();
+             const uint64_t table_bytes = std::max<size_t>(table.size(), 1) * sizeof(MTLResourceID);
+             if (!s.tex_table[ring] || s.tex_table_bytes[ring] < table_bytes) {
++                Bury(s, s.tex_table[ring]);
+                 s.tex_table[ring] = [s.device newBufferWithLength:table_bytes * 2 options:MTLResourceStorageModeShared];
+                 s.tex_table_bytes[ring] = s.tex_table[ring] ? table_bytes * 2 : 0;
+             }
+@@ -3958,6 +4831,33 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+             [enc endEncoding];
+             s.stat_uv_gathers += gathers.size();
+         }
++        if (dyn_skip && !probe_idx.empty()) {
++            // BB_RT_DYN_NEAR / FAR: one view position per skinned draw, read Ring frames later.
++            const uint32_t n = uint32_t(probe_idx.size());
++            if (s.dyn_probe_cap[ring] < n || !s.dyn_probe_out[ring] || !s.dyn_probe_idx[ring]) {
++                const uint32_t cap = n + n / 2 + 64;
++                Bury(s, s.dyn_probe_out[ring]);
++                s.dyn_probe_out[ring] = [s.device newBufferWithLength:uint64_t(cap) * 16
++                                                              options:MTLResourceStorageModeShared];
++                Bury(s, s.dyn_probe_idx[ring]);
++                s.dyn_probe_idx[ring] = [s.device newBufferWithLength:uint64_t(cap) * 4
++                                                              options:MTLResourceStorageModeShared];
++                s.dyn_probe_cap[ring] = s.dyn_probe_out[ring] && s.dyn_probe_idx[ring] ? cap : 0;
++            }
++            if (s.dyn_probe_cap[ring] >= n) {
++                std::memcpy(s.dyn_probe_idx[ring].contents, probe_idx.data(), uint64_t(n) * 4);
++                id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
++                enc.label = @"bbnr rt dynamic distances";
++                [enc setComputePipelineState:s.p_dynprobe];
++                [enc setBuffer:s.view offset:0 atIndex:0];
++                [enc setBuffer:s.dyn_probe_idx[ring] offset:0 atIndex:1];
++                [enc setBuffer:s.dyn_probe_out[ring] offset:0 atIndex:2];
++                [enc setBytes:&n length:sizeof(n) atIndex:3];
++                [enc dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
++                [enc endEncoding];
++                s.dyn_probe_keys[ring] = std::move(probe_keys);
++            }
++        }
+         MTLInstanceAccelerationStructureDescriptor* tdesc =
+             [MTLInstanceAccelerationStructureDescriptor descriptor];
+         tdesc.instanceCount = insts.size();
+@@ -3968,6 +4868,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+         const MTLAccelerationStructureSizes tsz = [s.device accelerationStructureSizesWithDescriptor:tdesc];
+         if (!s.tlas[ring] || s.tlas_bytes[ring] < tsz.accelerationStructureSize) {
+             const uint64_t bytes = tsz.accelerationStructureSize * 2;
++            Bury(s, s.tlas[ring]);
+             s.tlas[ring] = [s.device newAccelerationStructureWithSize:bytes];
+             s.tlas_bytes[ring] = bytes;
+         }
+@@ -3975,6 +4876,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+         const uint64_t scratch_total = align(scratch_used + tsz.buildScratchBufferSize);
+         if (!s.scratch[ring] || s.scratch_bytes[ring] < scratch_total) {
+             const uint64_t bytes = scratch_total + scratch_total / 2;
++            Bury(s, s.scratch[ring]);
+             s.scratch[ring] = [s.device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+             s.scratch_bytes[ring] = bytes;
+         }
+@@ -4032,6 +4934,10 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+         s.stat_dynamic += dynamic_count;
+         s.stat_refreshed += refreshed;
+         s.stat_misses += misses;
++        s.last_instances = uint32_t(insts.size());
++        s.last_dynamic = uint32_t(dynamic_count);
++        s.last_built = uint32_t(built_count);
++        s.last_refitted = uint32_t(s.stat_refitted - refits_before);
+         s.stat_cpu_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                                      cpu_start).count();
+         if (timing) {
+@@ -4046,7 +4952,9 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+                 for (int i = 0; i < 3; ++i) {
+                     const uint64_t a = t[i * 2].timestamp, b = t[i * 2 + 1].timestamp;
+                     if (a != MTLCounterErrorValue && b != MTLCounterErrorValue && b >= a) {
+-                        st.gpu_ms[i] += double(b - a) * tick / 1.0e6;
++                        const double ms = double(b - a) * tick / 1.0e6;
++                        st.gpu_ms[i] += ms;
++                        st.gpu_last[i] = ms;
+                     }
+                 }
+             }];
+@@ -4057,6 +4965,21 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+         s.scene_inst_blas.clear();
+         s.scene_inst_ps.clear();
+         s.scene_inst_key.clear();
++        if (s.pick_at > 0.0f) {
++            auto& pi = s.pick_inst[ring];
++            pi.clear();
++            for (const Inst& in : insts) {
++                State::PickInst p;
++                p.key = in.key;
++                p.ps = in.ps;
++                p.mask = in.mask;
++                p.kind = in.kind;
++                p.built = in.built;
++                p.alpha = in.tex != nil;
++                p.uvs = in.uvs != nil;
++                pi.push_back(p);
++            }
++        }
+         for (const Inst& in : insts) {
+             s.scene_inst_ps.push_back(in.ps);
+             s.scene_inst_key.push_back(in.key);
+@@ -4082,6 +5005,8 @@ bool Encode(const Frame& f, std::string& error) {
+         s.history_valid = false;
+         s.ratio_history = false;
+         s.refl_history = false;
++        s.ratio_hist.clear();
++        s.refl_hist.clear();
+         s.prev_scene_valid = false;
+         s.fog_history = false;
+         s.ae_valid = false;
+@@ -4114,6 +5039,7 @@ bool Encode(const Frame& f, std::string& error) {
+         const uint32_t slot = s.frame % SampleFrames;
+         const uint32_t base = slot * SamplesPerFrame;
+         const bool timing = s.timing;
++        const uint64_t fog_frames_before = s.stat_fog_frames;
+         const auto compute = [&](uint32_t pass) -> id<MTLComputeCommandEncoder> {
+             if (!timing) return [cmd computeCommandEncoder];
+             MTLComputePassDescriptor* pd = [MTLComputePassDescriptor computePassDescriptor];
+@@ -4154,13 +5080,18 @@ bool Encode(const Frame& f, std::string& error) {
+             const uint64_t bytes = (2 + MaxVoters) * 4;
+             const uint64_t acc_bytes = uint64_t(MaxVoters) * 12 * 4, glow_bytes = uint64_t(MaxVoters) * 4;
+             if (!s.portal_votes[ring]) {
++                Bury(s, s.portal_votes[ring]);
+                 s.portal_votes[ring] = [s.device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+                 if (s.portal_votes[ring]) std::memset(s.portal_votes[ring].contents, 0, bytes);
++                Bury(s, s.window_acc[ring]);
+                 s.window_acc[ring] = [s.device newBufferWithLength:acc_bytes options:MTLResourceStorageModeShared];
++                Bury(s, s.window_glow[ring]);
+                 s.window_glow[ring] = [s.device newBufferWithLength:glow_bytes options:MTLResourceStorageModeShared];
+                 if (s.window_acc[ring]) std::memset(s.window_acc[ring].contents, 0, acc_bytes);
+                 if (s.window_glow[ring]) std::memset(s.window_glow[ring].contents, 0, glow_bytes);
++                Bury(s, s.window_pts_count[ring]);
+                 s.window_pts_count[ring] = [s.device newBufferWithLength:16 options:MTLResourceStorageModeShared];
++                Bury(s, s.window_pts[ring]);
+                 s.window_pts[ring] = [s.device newBufferWithLength:4096 * 16 options:MTLResourceStorageModeShared];
+                 if (s.window_pts_count[ring]) std::memset(s.window_pts_count[ring].contents, 0, 16);
+                 s.portal_pending[ring] = false;
+@@ -4408,6 +5339,14 @@ bool Encode(const Frame& f, std::string& error) {
+             const bool fog_now = s.fog_shafts && (s.debug_mode == 0 || s.debug_mode == 10 || s.debug_mode == 11) && s.fog_buf && s.fog_bytes >= 96 &&
+                                  s.sets_buf && s.sets_bytes >= 288 && s.set_ids &&
+                                  s.set_ids.width == f.width && s.set_ids.height == f.height;
++            if (fog_now) {
++                // Its own encoder, for its own GPU time (pass 6).
++                [enc endEncoding];
++                enc = compute(6);
++                enc.label = @"bbnr rt fog";
++                [enc setAccelerationStructure:s.tlas[ring] atBufferIndex:0];
++                for (id<MTLAccelerationStructure> blas in unique) [enc useResource:blas usage:MTLResourceUsageRead];
++            }
+             if (fog_now) {
+                 const uint32_t fs = 4;
+                 const uint32_t fw = (f.width + fs - 1) / fs, fh = (f.height + fs - 1) / fs;
+@@ -4433,6 +5372,7 @@ bool Encode(const Frame& f, std::string& error) {
+                 FP.frame = s.frame;
+                 FP.history_valid = s.fog_history && f.camera_valid && !f.reset ? 1u : 0u;
+                 if (!s.fog_stats) {
++                    Bury(s, s.fog_stats);
+                     s.fog_stats = [s.device newBufferWithLength:16 * Ring options:MTLResourceStorageModeShared];
+                     std::memset(s.fog_stats.contents, 0, 16 * Ring);
+                 }
+@@ -4446,7 +5386,7 @@ bool Encode(const Frame& f, std::string& error) {
+                     static const bool fog_log = std::getenv("BB_RT_FOG_LOG") != nullptr;
+                     if (fog_log && s.frame % 60 == 0) {
+                         const uint32_t samples = ((fw + 15) / 16) * ((fh + 15) / 16);
+-                        std::printf("Ray tracing: fog log frame %u: game fog amount %.4f falloff %.4f (screen means)\n", s.frame,
++                        RtLog("Ray tracing: fog log frame %u: game fog amount %.4f falloff %.4f (screen means)\n", s.frame,
+                                     double(st[2]) / 1000.0 / std::max(1u, samples), double(st[3]) / 1000.0 / std::max(1u, samples));
+                     }
+                     st[0] = st[1] = st[2] = st[3] = 0;
+@@ -4522,10 +5462,15 @@ bool Encode(const Frame& f, std::string& error) {
+                 s.fog_history = true;
+                 ++s.stat_fog_frames;
+             }
++            // Exposure, grade, denoiser inputs and the stored image: pass 7.
++            [enc endEncoding];
++            enc = compute(7);
++            enc.label = @"bbnr rt post";
+             // Auto exposure: read this ring slot's last measurement (that frame is done), adapt,
+             // measure this frame.
+             if (s.auto_exposure && s.debug_mode == 0) {
+                 if (!s.lum_stats) {
++                    Bury(s, s.lum_stats);
+                     s.lum_stats = [s.device newBufferWithLength:16 * Ring options:MTLResourceStorageModeShared];
+                     std::memset(s.lum_stats.contents, 0, 16 * Ring);
+                 }
+@@ -4555,7 +5500,7 @@ bool Encode(const Frame& f, std::string& error) {
+                     s.ae_now.store(s.ae_factor, std::memory_order_relaxed);
+                     static const bool ae_log = std::getenv("BB_RT_AE_LOG") != nullptr;
+                     if (ae_log && s.frame % 15 == 0) {
+-                        std::printf("Ray tracing: AE frame %u log2 avg %.2f target %.3f factor %.3f\n", s.frame,
++                        RtLog("Ray tracing: AE frame %u log2 avg %.2f target %.3f factor %.3f\n", s.frame,
+                                     s.ae_log_avg, target, s.ae_factor);
+                     }
+                     s.stat_ae_log += s.ae_log_avg;
+@@ -4598,6 +5543,7 @@ bool Encode(const Frame& f, std::string& error) {
+                                                      mipmapped:NO];
+                         td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+                         td.storageMode = MTLStorageModePrivate;
++                        Bury(s, s.dn_tex[i]);
+                         s.dn_tex[i] = [s.device newTextureWithDescriptor:td];
+                     }
+                 }
+@@ -4656,28 +5602,41 @@ bool Encode(const Frame& f, std::string& error) {
+         if (timing) {
+             id<MTLCounterSampleBuffer> samples = s.samples;
+             const double tick = s.tick_ns;
++            const bool fog_timed = s.stat_fog_frames != fog_frames_before;
+             [cmd addCompletedHandler:^(id<MTLCommandBuffer>) {
+-                NSData* data = [samples resolveCounterRange:NSMakeRange(base + 6, 2)];
+-                if (!data || data.length < 2 * sizeof(MTLCounterResultTimestamp)) return;
++                // Samples 6-7 (GI), 12-13 (fog, if it ran), 14-15 (post).
++                NSData* data = [samples resolveCounterRange:NSMakeRange(base + 6, 10)];
++                if (!data || data.length < 10 * sizeof(MTLCounterResultTimestamp)) return;
+                 const auto* t = static_cast<const MTLCounterResultTimestamp*>(data.bytes);
+                 State& st = St();
+                 std::scoped_lock l{st.mutex};
+-                const uint64_t a = t[0].timestamp, b = t[1].timestamp;
+-                if (a != MTLCounterErrorValue && b != MTLCounterErrorValue && b >= a) {
+-                    st.gpu_ms[3] += double(b - a) * tick / 1.0e6;
++                const auto pass = [&](int at, int slot) {
++                    const uint64_t a = t[at].timestamp, b = t[at + 1].timestamp;
++                    if (a == MTLCounterErrorValue || b == MTLCounterErrorValue || b < a) return;
++                    const double ms = double(b - a) * tick / 1.0e6;
++                    st.gpu_ms[slot] += ms;
++                    st.gpu_last[slot] = ms;
++                };
++                pass(0, 3);
++                if (fog_timed) {
++                    pass(6, 4);
++                    ++st.gpu_fog_frames;
++                } else {
++                    st.gpu_last[4] = 0;
+                 }
++                pass(8, 5);
+                 ++st.gpu_frames;
+             }];
+         }
+         if (s.stat_frames % 300 == 0) {
+             const double n = double(s.stat_frames);
+             const double g = s.gpu_frames ? double(s.gpu_frames) : 1.0;
+-            std::printf("Ray tracing: %llu frames (%llu without draws); per frame %.0f triangles in "
++            RtLog("Ray tracing: %llu frames (%llu without draws); per frame %.0f triangles in "
+                         "%.0f instances (%.0f kept out of view), %.1f skipped; BLAS built %.1f (%.0f triangles), dynamic %.1f (%.1f "
+                         "skinned, %.1f repeated, %.1f refitted), %.1f new, %.1f refreshed; cache %zu "
+                         "entries, %.0f MiB; draws %.1f new, "
+-                        "%.1f gone; CPU %.2f ms; GPU convert %.2f ms, BLAS %.2f ms, TLAS %.2f ms, trace "
+-                        "%.2f ms\n",
++                        "%.1f gone; CPU %.2f ms; GPU convert %.2f ms, BLAS %.2f ms, TLAS %.2f ms, GI "
++                        "%.2f ms, fog %.2f ms, post %.2f ms\n",
+                         (unsigned long long)s.stat_frames, (unsigned long long)s.stat_empty,
+                         double(s.stat_tris) / n, double(s.stat_geoms) / n, double(s.stat_kept) / n,
+                         double(s.stat_skipped) / n,
+@@ -4688,30 +5647,63 @@ bool Encode(const Frame& f, std::string& error) {
+                         double(s.stat_refreshed) / n, s.cache.size(),
+                         double(s.cache_bytes) / 1048576.0, double(s.stat_new) / n,
+                         double(s.stat_gone) / n, s.stat_cpu_ms / n, s.gpu_ms[0] / g, s.gpu_ms[1] / g,
+-                        s.gpu_ms[2] / g, s.gpu_ms[3] / g);
++                        s.gpu_ms[2] / g, s.gpu_ms[3] / g,
++                        s.gpu_ms[4] / (s.gpu_fog_frames ? double(s.gpu_fog_frames) : 1.0), s.gpu_ms[5] / g);
++            if (s.ft_count) {
++                const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - s.start_clock).count();
++                RtLog("Ray tracing: frame pacing at %.0f s: %llu frames, mean %.1f ms (%.0f FPS), worst %.1f ms, "
++                            "%llu over 50 ms, %llu over 100 ms\n",
++                            t, (unsigned long long)s.ft_count, s.ft_sum / double(s.ft_count),
++                            1000.0 * double(s.ft_count) / std::max(s.ft_sum, 1.0), s.ft_max,
++                            (unsigned long long)s.ft_slow, (unsigned long long)s.ft_very_slow);
++            }
++            s.ft_sum = s.ft_max = 0;
++            s.ft_count = s.ft_slow = s.ft_very_slow = 0;
+             const double lf = s.stat_light_frames ? double(s.stat_light_frames) : 1.0;
+             const double lg = s.gpu_light_frames ? double(s.gpu_light_frames) : 1.0;
+-            std::printf("Ray tracing: moon traced in %llu frames; alpha test: %.1f instances; surfaces "
++            if (s.dyn_near > 0.0f || s.dyn_far > 0.0f) {
++                RtLog("Ray tracing: distant animated models: %.1f a frame kept from an earlier frame "
++                            "(BB_RT_DYN_NEAR %.0f m: every 2nd frame, BB_RT_DYN_FAR %.0f m: every 4th; 0: off%s)\n",
++                            double(s.stat_dyn_reused) / n, s.dyn_near, s.dyn_far,
++                            s.p_dynprobe ? "" : "; no probe pipeline, off");
++            }
++            s.stat_dyn_reused = 0;
++            RtLog("Ray tracing: animated models fully built a frame: %.1f without a structure to refit "
++                        "(%.1f never built before), %.1f with another triangle count, %.1f after more than 8 "
++                        "frames, %.1f periodic (BB_RT_DYN_REBUILD %d), %.1f for the slot\n",
++                        double(s.stat_dyn_full[0]) / n, double(s.stat_dyn_first) / n, double(s.stat_dyn_full[1]) / n,
++                        double(s.stat_dyn_full[2]) / n, double(s.stat_dyn_full[3]) / n, s.dyn_rebuild,
++                        double(s.stat_dyn_full[4]) / n);
++            for (auto& v : s.stat_dyn_full) v = 0;
++            s.stat_dyn_first = 0;
++            RtLog("Ray tracing: BLAS rules: occurrence key %d, refit stagger %d; rebuild budget %lld triangles: "
++                  "%.1f a frame left out, %.1f kept a frame, %.1f refitted once more; memory cap %llu MiB: "
++                  "%llu entries evicted\n",
++                  s.occ_key ? 1 : 0, s.refit_stagger ? 1 : 0, (long long)s.rebuild_budget, double(s.stat_deferred) / n,
++                  double(s.stat_held) / n, double(s.stat_budget_refits) / n,
++                  (unsigned long long)(s.blas_cap / 1048576ull), (unsigned long long)s.stat_capped);
++            s.stat_deferred = s.stat_held = s.stat_budget_refits = s.stat_capped = 0;
++            RtLog("Ray tracing: moon traced in %llu frames; alpha test: %.1f instances; surfaces "
+                         "with albedo %.1f; %.1f textures a frame, %llu surface gathers\n",
+                         (unsigned long long)s.stat_moon_frames, double(s.stat_alpha_instances) / n,
+                         double(s.stat_surfaces) / n, double(s.stat_alpha_textures) / n,
+                         (unsigned long long)s.stat_uv_gathers);
+-            std::printf("Ray tracing: reflections in %llu frames, fog shafts in %llu\n",
++            RtLog("Ray tracing: reflections in %llu frames, fog shafts in %llu\n",
+                         (unsigned long long)s.stat_refl_frames, (unsigned long long)s.stat_fog_frames);
+             s.stat_refl_frames = s.stat_fog_frames = 0;
+             if (s.motivated) {
+                 if (s.moon_own) {
+                 const double pf = s.stat_portal_frames ? double(s.stat_portal_frames) : 1.0;
+-                std::printf("Ray tracing: windows: %zu known (%llu new); %.1f window instances a frame; largest target-4 "
++                RtLog("Ray tracing: windows: %zu known (%llu new); %.1f window instances a frame; largest target-4 "
+                             "luminance %.4f, %.1f pixels over %.3f a frame\n",
+                             s.portals.size(), (unsigned long long)s.stat_portal_new, double(s.stat_portal_insts) / pf,
+                             s.stat_portal_max, double(s.stat_portal_pixels) / pf, s.portal_lum);
+                 s.stat_portal_new = s.stat_portal_pixels = s.stat_portal_insts = s.stat_portal_frames = 0;
+                 s.stat_portal_max = 0.0f;
+             }
+-            if (s.window_light) std::printf("Ray tracing: window projectors: %u lit (of %zu windows seen)\n", s.stat_window_lights, s.windows.size());
++            if (s.window_light) RtLog("Ray tracing: window projectors: %u lit (of %zu windows seen)\n", s.stat_window_lights, s.windows.size());
+             if (s.window_log) {
+-                std::printf("Ray tracing: window finder: %llu glass instances flagged, %llu window pixels (since the last line); %zu windows\n",
++                RtLog("Ray tracing: window finder: %llu glass instances flagged, %llu window pixels (since the last line); %zu windows\n",
+                             (unsigned long long)s.stat_window_flagged, (unsigned long long)s.stat_window_pixels, s.windows.size());
+                 s.stat_window_flagged = s.stat_window_pixels = 0;
+             }
+@@ -4760,33 +5752,33 @@ bool Encode(const Frame& f, std::string& error) {
+                             near = &sp;
+                         }
+                     }
+-                    std::printf("Ray tracing: window %u ps %016llx at %.2f %.2f %.2f, out %+.2f %+.2f %+.2f, glow %.3f, %.0f samples; "
++                    RtLog("Ray tracing: window %u ps %016llx at %.2f %.2f %.2f, out %+.2f %+.2f %+.2f, glow %.3f, %.0f samples; "
+                                 "moon %+.2f %+.2f %+.2f (facing %+.2f)",
+                                 id, (unsigned long long)w->ps, pos[0], pos[1], pos[2], out[0], out[1], out[2], w->glow, w->samples,
+                                 moon[0], moon[1], moon[2], facing);
+                     if (near) {
+                         const double in = -(near->axis[0] * out[0] + near->axis[1] * out[1] + near->axis[2] * out[2]);
+-                        std::printf("; spot %.1f m off (R %.0f, axis %+.2f %+.2f %+.2f, into the room %+.2f)", std::sqrt(best),
++                        RtLog("; spot %.1f m off (R %.0f, axis %+.2f %+.2f %+.2f, into the room %+.2f)", std::sqrt(best),
+                                     near->R, near->axis[0], near->axis[1], near->axis[2], in);
+                     } else {
+-                        std::printf("; no spot within 5 m");
++                        RtLog("; no spot within 5 m");
+                     }
+-                    std::printf("\n");
++                    RtLog("\n");
+                     for (size_t k = 0; k < w->panes.size(); ++k) {
+                         const WindowLightHost& o = w->panes[k];
+-                        std::printf("Ray tracing:   pane %zu at %.2f %.2f %.2f, %.2f x %.2f m, out %+.2f %+.2f %+.2f, beam %+.2f %+.2f %+.2f\n",
++                        RtLog("Ray tracing:   pane %zu at %.2f %.2f %.2f, %.2f x %.2f m, out %+.2f %+.2f %+.2f, beam %+.2f %+.2f %+.2f\n",
+                                     k + 1, o.c[0], o.c[1], o.c[2], 2.0f * o.c[3], 2.0f * o.u[3], o.n[0], o.n[1], o.n[2],
+                                     o.d[0], o.d[1], o.d[2]);
+                     }
+                 }
+             }
+-            std::printf("Ray tracing: motivated lights: %llu real, %llu fills dropped, %llu the hunter's (x%.2f); ours in %llu frames\n",
++            RtLog("Ray tracing: motivated lights: %llu real, %llu fills dropped, %llu the hunter's (x%.2f); ours in %llu frames\n",
+                             (unsigned long long)s.stat_kind[0], (unsigned long long)s.stat_kind[1],
+                             (unsigned long long)s.stat_kind[2], s.player_light,
+                             (unsigned long long)s.stat_direct_frames);
+                 s.stat_kind[0] = s.stat_kind[1] = s.stat_kind[2] = 0;
+                 s.stat_direct_frames = 0;
+-                std::printf("Ray tracing: light normals captured in %llu frames, %zu textures\n",
++                RtLog("Ray tracing: light normals captured in %llu frames, %zu textures\n",
+                             (unsigned long long)s.stat_normal_frames, s.normal_ptrs.size());
+                 s.stat_normal_frames = 0;
+                 s.normal_ptrs.clear();
+@@ -4794,46 +5786,46 @@ bool Encode(const Frame& f, std::string& error) {
+ 
+             if (s.ncount && static_cast<const uint32_t*>(s.ncount.contents)[16] > 0) {
+                 uint32_t* c = static_cast<uint32_t*>(s.ncount.contents);
+-                std::printf("Ray tracing: normal frames agreeing with the depth (of %u):", c[16]);
+-                for (int k = 0; k < 16; ++k) std::printf(" %d:%.3f", k, double(c[k]) / c[16]);
+-                std::printf("\n");
++                RtLog("Ray tracing: normal frames agreeing with the depth (of %u):", c[16]);
++                for (int k = 0; k < 16; ++k) RtLog(" %d:%.3f", k, double(c[k]) / c[16]);
++                RtLog("\n");
+                 std::memset(c, 0, 17 * 4);
+             }
+             if (s.ncount && static_cast<const uint32_t*>(s.ncount.contents)[32 + 3] > 0) {
+                 uint32_t* g = static_cast<uint32_t*>(s.ncount.contents) + 32;
+-                std::printf("Ray tracing: local light per cell (8x6), game / ours / moon, mean luma:");
++                RtLog("Ray tracing: local light per cell (8x6), game / ours / moon, mean luma:");
+                 for (int i = 0; i < 48; ++i) {
+                     const double n = std::max(1u, g[i * 4 + 3]);
+-                    std::printf("%s %.3f/%.3f/%.3f", i % 8 == 0 ? "\n " : " |", g[i * 4] / 1000.0 / n,
++                    RtLog("%s %.3f/%.3f/%.3f", i % 8 == 0 ? "\n " : " |", g[i * 4] / 1000.0 / n,
+                                 g[i * 4 + 1] / 1000.0 / n, g[i * 4 + 2] / 1000.0 / n);
+                 }
+-                std::printf("\n");
++                RtLog("\n");
+                 std::memset(g, 0, 48 * 4 * 4);
+             }
+             if (s.texshow_frames && s.probe_buf) {
+                 const float* v = static_cast<const float*>(s.probe_buf.contents) + 1024;
+-                std::printf("Ray tracing: debug %d texture samples (8x6 grid, rgba):", s.debug_mode);
++                RtLog("Ray tracing: debug %d texture samples (8x6 grid, rgba):", s.debug_mode);
+                 for (int i = 0; i < 48; ++i) {
+-                    std::printf("%s %.3f %.3f %.3f %.3f", i % 8 == 0 ? "\n " : " |", v[i * 4], v[i * 4 + 1], v[i * 4 + 2], v[i * 4 + 3]);
++                    RtLog("%s %.3f %.3f %.3f %.3f", i % 8 == 0 ? "\n " : " |", v[i * 4], v[i * 4 + 1], v[i * 4 + 2], v[i * 4 + 3]);
+                 }
+-                std::printf("\n");
++                RtLog("\n");
+                 s.texshow_frames = 0;
+             }
+             if (s.probe_x >= 0 && s.probe_buf) {
+                 const float* pr = static_cast<const float*>(s.probe_buf.contents);
+                 const int m = int(pr[0]);
+-                std::printf("Ray tracing: probe pixel %d,%d at view %.2f %.2f %.2f: %d tile lights; visible %.3f of %.4f (%.4f lit, %.0f traced)\n", s.probe_x,
++                RtLog("Ray tracing: probe pixel %d,%d at view %.2f %.2f %.2f: %d tile lights; visible %.3f of %.4f (%.4f lit, %.0f traced)\n", s.probe_x,
+                             s.probe_y, pr[1], pr[2], pr[3], m, pr[4], pr[5], pr[6], pr[7]);
+                 for (int j = 0; j < m && j < 120; ++j) {
+                     const float* o = pr + 8 + j * 8;
+                     if (!(o[1] < 1.0f)) continue; // out of range
+-                    std::printf("  light %4.0f  R %6.2f  d/R %.2f  N.L %+.2f  weight %.4f  colour %.3f %.3f %.3f\n",
++                    RtLog("  light %4.0f  R %6.2f  d/R %.2f  N.L %+.2f  weight %.4f  colour %.3f %.3f %.3f\n",
+                                 o[0], o[7], std::sqrt(std::max(o[1], 0.0f)), o[2], o[3], o[4], o[5], o[6]);
+                 }
+             }
+             if (s.stat_ae_frames) {
+                 const double af = double(s.stat_ae_frames);
+-                std::printf("Ray tracing: auto exposure: scene log2 average %.2f (%.4f), factor %.2f "
++                RtLog("Ray tracing: auto exposure: scene log2 average %.2f (%.4f), factor %.2f "
+                             "(reference %.3f, power %.2f, %.2f..%.2f)\n",
+                             s.stat_ae_log / af, std::exp2(s.stat_ae_log / af), s.stat_ae_factor / af,
+                             s.ae_ref, s.ae_power, s.ae_min, s.ae_max);
+@@ -4842,20 +5834,23 @@ bool Encode(const Frame& f, std::string& error) {
+             }
+             s.stat_moon_frames = s.stat_alpha_instances = s.stat_alpha_textures = s.stat_uv_gathers = 0;
+             s.stat_surfaces = 0;
+-            std::printf("Ray tracing: light shadows in %llu of %llu frames: per such frame %.0f lights "
++            RtLog("Ray tracing: light shadows in %llu of %llu frames: per such frame %.0f lights "
+                         "from %.0f draws in %.1f runs, %.1f rejected, %.1f repeats dropped, %llu fits "
+                         "failed (last: residual "
+-                        "%.2g, scale %.4f, y %s); GPU shadows %.2f ms, composite %.2f ms\n",
++                        "%.2g, scale %.4f, y %s); GPU shadows %.2f ms, composite %.2f ms, reflections %.2f ms "
++                        "(per run, in %llu runs)\n",
+                         (unsigned long long)s.stat_light_frames, (unsigned long long)s.stat_frames,
+                         double(s.stat_lights) / lf, double(s.stat_light_draws) / lf,
+                         double(s.stat_segments) / lf, double(s.stat_rejected) / lf,
+                         double(s.stat_dupes) / lf,
+                         (unsigned long long)s.stat_fit_failed, s.fit_residual, s.fit_scale,
+                         s.fit_flip == 1 ? "up" : s.fit_flip == 0 ? "down" : "-",
+-                        s.gpu_light_ms[0] / lg, s.gpu_light_ms[1] / lg);
++                        s.gpu_light_ms[0] / lg, s.gpu_light_ms[1] / lg,
++                        s.gpu_light_ms[2] / (s.gpu_refl_runs ? double(s.gpu_refl_runs) : 1.0),
++                        (unsigned long long)s.gpu_refl_runs);
+             {
+                 const double px = s.shadow_sum[0] ? double(s.shadow_sum[0]) : 1.0;
+-                std::printf("Ray tracing: light shadow pixels %.0f a frame: %.1f tile lights, %.2f rays "
++                RtLog("Ray tracing: light shadow pixels %.0f a frame: %.1f tile lights, %.2f rays "
+                             "each, %.1f %% of rays blocked, %.2f %% of pixels below 0.9 lit, %.2f %% "
+                             "below 0.5\n",
+                             double(s.shadow_sum[0]) / lf, double(s.shadow_sum[5]) / px,
+@@ -4866,14 +5861,14 @@ bool Encode(const Frame& f, std::string& error) {
+             }
+             s.stat_lights = s.stat_segments = s.stat_rejected = s.stat_light_draws = s.stat_dupes = 0;
+             s.stat_light_frames = s.stat_fit_failed = 0;
+-            s.gpu_light_ms[0] = s.gpu_light_ms[1] = 0;
+-            s.gpu_light_frames = 0;
++            for (auto& v : s.gpu_light_ms) v = 0;
++            s.gpu_light_frames = s.gpu_refl_runs = 0;
+             s.stat_new = s.stat_gone = s.stat_moved = 0;
+             s.stat_built = s.stat_built_tris = s.stat_dynamic = s.stat_refreshed = s.stat_misses = 0;
+             s.stat_skinned = s.stat_repeated = s.stat_refitted = s.stat_kept = 0;
+             if (s.debug_mode == 5) {
+                 const double all = double(s.check_sum[0] + s.check_sum[1] + s.check_sum[2]);
+-                std::printf("Ray tracing: alignment check: %.2f %% of raster geometry pixels agree "
++                RtLog("Ray tracing: alignment check: %.2f %% of raster geometry pixels agree "
+                             "with the traced depth, %.2f %% hit elsewhere, %.2f %% missed; %llu sky "
+                             "pixels hit\n",
+                             all ? 100.0 * s.check_sum[0] / all : 0.0,
+@@ -4884,8 +5879,8 @@ bool Encode(const Frame& f, std::string& error) {
+             }
+             s.stat_frames = s.stat_tris = s.stat_geoms = s.stat_skipped = s.stat_empty = 0;
+             s.stat_cpu_ms = 0;
+-            s.gpu_ms[0] = s.gpu_ms[1] = s.gpu_ms[2] = s.gpu_ms[3] = 0;
+-            s.gpu_frames = 0;
++            for (auto& v : s.gpu_ms) v = 0;
++            s.gpu_frames = s.gpu_fog_frames = 0;
+         }
+         NextFrame(s);
+         return true;
+@@ -5030,7 +6025,7 @@ bool InverseAffine(const Affine& t, double inv[4][4]) {
+     NSError* error = nil;
+     id<MTLRenderPipelineState> p = [s.device newRenderPipelineStateWithDescriptor:d error:&error];
+     if (!p) {
+-        std::printf("Ray tracing: light composite pipeline (formats %lu, %lu): %s\n",
++        RtLog("Ray tracing: light composite pipeline (formats %lu, %lu): %s\n",
+                     (unsigned long)f0, (unsigned long)f1,
+                     error ? error.localizedDescription.UTF8String : "unknown");
+     }
+@@ -5140,7 +6135,7 @@ void AddLights(const LightShader* shader, const void* const* data, const uint64_
+                 const float* g = floats(r.buffer, r.base + 11);
+                 if ((d < 30.0f || l.col[2] > l.col[0]) && g) {
+                     ++printed;
+-                    std::printf("Ray tracing: record %016llx/%d: d %5.1f value %.4f diffuse %.3f %.3f %.3f power %.1f specular %.3f %.3f %.3f\n",
++                    RtLog("Ray tracing: record %016llx/%d: d %5.1f value %.4f diffuse %.3f %.3f %.3f power %.1f specular %.3f %.3f %.3f\n",
+                                 (unsigned long long)shader->hash, i, d, l.value, l.col[0], l.col[1], l.col[2],
+                                 g[r.base + 7], g[r.base + 8], g[r.base + 9], g[r.base + 10]);
+                 }
+@@ -5150,6 +6145,12 @@ void AddLights(const LightShader* shader, const void* const* data, const uint64_
+     }
+ }
+ 
++bool LightsWanted() {
++    State& s = St();
++    std::scoped_lock lock{s.mutex};
++    return s.ok && s.shadows;
++}
++
+ bool BeginLights(void* command_buffer, void* diffuse, void* specular, std::string& error) {
+     State& s = St();
+     std::scoped_lock lock{s.mutex};
+@@ -5163,20 +6164,10 @@ bool BeginLights(void* command_buffer, void* diffuse, void* specular, std::strin
+         }
+         for (int i = 0; i < 2; ++i) {
+             id<MTLTexture> t = targets[i];
+-            if (!s.before[i] || s.before[i].width != t.width || s.before[i].height != t.height ||
+-                s.before[i].pixelFormat != t.pixelFormat) {
+-                MTLTextureDescriptor* d =
+-                    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:t.pixelFormat
+-                                                                       width:t.width
+-                                                                      height:t.height
+-                                                                   mipmapped:NO];
+-                d.usage = MTLTextureUsageShaderRead;
+-                d.storageMode = MTLStorageModePrivate;
+-                s.before[i] = [s.device newTextureWithDescriptor:d];
+-                if (!s.before[i]) {
+-                    error = "no memory for the light copies";
+-                    return false;
+-                }
++            s.before[i] = Sized(s, kTexBefore0 + i, t.pixelFormat, t.width, t.height, MTLTextureUsageShaderRead);
++            if (!s.before[i]) {
++                error = "no memory for the light copies";
++                return false;
+             }
+         }
+         id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+@@ -5264,7 +6255,7 @@ void SetLightNormal(void* texture) {
+         if (log && s.frame >= 900 && printed < 400 && !(s.frame == last && s.normal_frame == s.frame)) {
+             ++printed;
+             last = s.frame;
+-            std::printf("Ray tracing: normal slot frame %u: %p (%lux%lu fmt %lu) gbuf1 %p set_ids %p target0 %p extra %p\n",
++            RtLog("Ray tracing: normal slot frame %u: %p (%lux%lu fmt %lu) gbuf1 %p set_ids %p target0 %p extra %p\n",
+                         s.frame, texture, (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.pixelFormat,
+                         (__bridge void*)s.gbuf[1], (__bridge void*)s.set_ids, (__bridge void*)s.gbuf_target0,
+                         (__bridge void*)s.gbuf_extra);
+@@ -5304,18 +6295,8 @@ bool BeginLocalLights(void* command_buffer, std::string& error) {
+         }
+         for (int i = 0; i < 2; ++i) {
+             id<MTLTexture> t = targets[i];
+-            if (!s.mid[i] || s.mid[i].width != t.width || s.mid[i].height != t.height ||
+-                s.mid[i].pixelFormat != t.pixelFormat) {
+-                MTLTextureDescriptor* d =
+-                    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:t.pixelFormat
+-                                                                       width:t.width
+-                                                                      height:t.height
+-                                                                   mipmapped:NO];
+-                d.usage = MTLTextureUsageShaderRead;
+-                d.storageMode = MTLStorageModePrivate;
+-                s.mid[i] = [s.device newTextureWithDescriptor:d];
+-                if (!s.mid[i]) return false;
+-            }
++            s.mid[i] = Sized(s, kTexMid0 + i, t.pixelFormat, t.width, t.height, MTLTextureUsageShaderRead);
++            if (!s.mid[i]) return false;
+         }
+         id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+         blit.label = @"bbnr rt lights after the moon";
+@@ -5372,7 +6353,7 @@ int LightKind(State& s, const Frame& f, const GpuLight& l, const GameLight& g) {
+             }
+             if (dcam > 0.16f && dl > 0.09f && diff < 0.12f) {
+                 s.player_lights[sig] = true;
+-                std::printf("Ray tracing: light %.2f %.2f %.2f (%.1f m) follows the hunter\n", r, gr, b, R);
++                RtLog("Ray tracing: light %.2f %.2f %.2f (%.1f m) follows the hunter\n", r, gr, b, R);
+             }
+             it->second = {{w[0], w[1], w[2]}, {cam[0], cam[1], cam[2]}, now};
+             if (s.player_lights.count(sig)) {
+@@ -5588,6 +6569,236 @@ static void WindowPanes(const State& s, State::WindowInfo& w) {
+     }
+ }
+ 
++// BB_RT_FILL_LAMP_MIN: bloodborne-pc-path-tracing's Rt::LampFloor, as its light pass applies it.
++// A flame-coloured light (green <= 0.9 x red, red over blue) is an emitter once it showed the warm
++// hue (Rt::WarmEmitter: red >= 1 with blue 0.4-0.6 x red or a fire over 3, or the lantern hue at any
++// brightness: green >= 0.7 x red, blue <= 0.4 x red) or flickered (BB_RT_FILL_FLICKER: 6 reversals
++// of a step over 1 %); both latch, and an emitter is raised to the floor at once, every frame. A
++// light within 2 m of a still emitter is its fixture's own light (BB_RT_FILL_CLUSTER) and is raised
++// too unless it is carried: within 1 m of a light that moved over 0.5 m. Not ported: the enclosure
++// measure and the held-torch test by the fire effect (the hand torch is brighter than the floor).
++using FlameFx = FlameFxState;
++
++// bloodborne-pc-path-tracing's Rt::FlameNoise: smooth irregular noise in [-1, 1] from three
++// incommensurate sines (0.25-1.6 Hz), phases and rates from the light's id.
++static float FlameNoise(uint64_t id, double t) {
++    uint64_t h = (id + 0x51ED27ull) * 0xD6E8FEB86659FD93ull;
++    const auto next = [&] {
++        h ^= h >> 31;
++        h *= 0xBF58476D1CE4E5B9ull;
++        h ^= h >> 29;
++        return float(h & 0xFFFFFF) / float(0x1000000);
++    };
++    constexpr float TwoPi = 6.28318531f;
++    constexpr float lo[3] = {0.25f, 0.6f, 1.0f}, span[3] = {0.35f, 0.4f, 0.6f}, wt[3] = {0.5f, 0.3f, 0.2f};
++    float v = 0.0f;
++    for (int k = 0; k < 3; ++k) {
++        const float fr = lo[k] + span[k] * next();
++        v += wt[k] * std::sin(float(std::fmod(t * fr, 1.0)) * TwoPi + TwoPi * next());
++    }
++    return v;
++}
++
++// bloodborne-pc-path-tracing's Rt::FlameSway: a smooth wander (m) per light, two sines per axis
++// (0.4-1.3 Hz), vertical half as wide.
++static void FlameSway(uint64_t id, double t, float amp, float* o) {
++    if (!(amp > 0.0f)) return;
++    uint64_t h = id * 0x9E3779B97F4A7C15ull;
++    const auto next = [&] {
++        h ^= h >> 31;
++        h *= 0xBF58476D1CE4E5B9ull;
++        h ^= h >> 29;
++        return float(h & 0xFFFFFF) / float(0x1000000);
++    };
++    constexpr float TwoPi = 6.28318531f;
++    for (int a = 0; a < 3; ++a) {
++        const float f1 = 0.4f + 0.5f * next(), f2 = 0.8f + 0.5f * next();
++        const float p1 = TwoPi * next(), p2 = TwoPi * next();
++        const float v = 0.6f * std::sin(float(std::fmod(t * f1, 1.0)) * TwoPi + p1) +
++                        0.4f * std::sin(float(std::fmod(t * f2, 1.0)) * TwoPi + p2);
++        o[a] += amp * v * (a == 1 ? 0.5f : 1.0f);
++    }
++}
++
++// The emitter pass of bloodborne-pc-path-tracing for one flame light (its track `t`), once a
++// frame: the game's flicker smoothed and amplified (Rt::FlickerScale), a flicker of our own for
++// flames the game keeps steady, big fires brighter, the flame's sway and a fire pit's lift.
++// Not ported: the enclosure measure the Windows version tells lamps and fire pits by; here a
++// lamp is a still light of 1-6 m no brighter than a lantern (BB_RT_EMITTER_BRIGHT), and a fire
++// pit a still fire brighter than that with a range of BB_RT_FIRE_LIFT_RMIN (10 m: the hand torch
++// and wall torches reach 8.5 m) or more.
++static void FlameEffects(State& s, State::LanternTrack& t, const GpuLight& l, const GameLight& g, bool carried,
++                         float sum, FlameFx& fx) {
++    const float R = l.pos_k[3] > 0.0f ? 1.0f / std::sqrt(l.pos_k[3]) : 0.0f;
++    const float peak = std::max({g.col[0], g.col[1], g.col[2]});
++    const bool lamp = !carried && R >= s.fx_lamp_rmin && R <= s.fx_lamp_rmax && peak <= s.fx_bright;
++    const bool candle = !lamp && !carried && R <= s.fx_candle_rmax;
++    float grow = 1.0f;
++    if (!lamp && !candle && s.fx_bright > 0.0f) grow = std::sqrt(std::max(peak / s.fx_bright, 1.0f));
++    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - s.fx_t0).count();
++    // Rt::FlickerScale on the colour sum.
++    float k = 1.0f;
++    if (sum > 0.0f && std::isfinite(sum)) {
++        if (t.fl_mean > 0.0f) {
++            t.fl_mean += s.fx_flicker_avg * (sum - t.fl_mean);
++            t.fl_slow += s.fx_flicker_smooth * (sum - t.fl_slow);
++            t.fl_dev += s.fx_flicker_avg * (std::fabs(sum / t.fl_mean - 1.0f) - t.fl_dev);
++        } else {
++            t.fl_mean = t.fl_slow = sum;
++        }
++        k = std::clamp(1.0f + s.fx_flicker * (t.fl_slow / t.fl_mean - 1.0f), 0.25f, 2.5f) * t.fl_mean / sum;
++    }
++    if (t.fl_dev < s.fx_steady_dev && s.fx_steady > 0.0f) {
++        float noise = FlameNoise(t.id, secs);
++        if (grow > 1.0f) noise += s.fx_big_fast * FlameNoise(t.id ^ 0x9E3779B97F4A7C15ull, secs * 3.0);
++        k *= std::exp(s.fx_steady * std::pow(grow, s.fx_big_flicker) * noise);
++    }
++    if (grow > 1.0f) k *= s.fx_big_gain;
++    fx.k = k;
++    if (!lamp) {
++        const float amp = carried ? s.fx_sway * std::clamp(R / 8.5f, 0.2f, 1.0f) : s.fx_fixed_sway + s.fx_sway * (grow - 1.0f);
++        FlameSway(t.id, secs, amp, fx.o);
++    }
++    if (!lamp && !carried && grow > 1.0f && R >= s.fx_fire_rmin) fx.o[1] += s.fx_fire_lift;
++}
++
++float LanternScale(State& s, const Frame& f, const GpuLight& l, const GameLight& g, FlameFx* fx) {
++    const float r = g.col[0], gr = g.col[1], b = g.col[2];
++    const float sum = r + gr + b;
++    if ((!(s.lantern_min > 0.0f) && !s.flame_fx) || !(sum > 0.0f) || r <= b) return 1.0f;
++    const bool flame = r > 0.0f && gr <= 0.9f * r;
++    if (!flame) return 1.0f;
++    // ... or the game's lamp model (1/d², model 1: the lamps' and candles' lights): a flame-coloured
++    // light of that model is a fixture's flame from its first frame. (A checkpoint lamp's
++    // 0.59 0.38 0.21 is neither hue and steady enough that the flicker took ~20 s to latch: it
++    // came on bright all of a sudden.)
++    const bool warm = (r >= 1.0f && b < 0.6f * r && (b >= 0.4f * r || r > 3.0f)) ||
++                      (r > 0.0f && gr >= 0.7f * r && b <= 0.4f * r) || g.model == 1;
++    const float* iv = f.inv_view;
++    float w[3];
++    for (int k = 0; k < 3; ++k) w[k] = iv[k * 4] * l.pos_k[0] + iv[k * 4 + 1] * l.pos_k[1] + iv[k * 4 + 2] * l.pos_k[2] + iv[k * 4 + 3];
++    const auto dist2 = [](const float* a, const float* c) {
++        return (a[0] - c[0]) * (a[0] - c[0]) + (a[1] - c[1]) * (a[1] - c[1]) + (a[2] - c[2]) * (a[2] - c[2]);
++    };
++    // The same light: the nearest one of an earlier frame within 1 m with a similar colour sum
++    // (each claimed once a frame; a repeat in this frame's other light pass within 5 cm).
++    State::LanternTrack* t = nullptr;
++    float best = 1.0f;
++    for (auto& c : s.lantern_tracks) {
++        const float d2 = dist2(c.w, w);
++        if (c.last == s.frame) {
++            if (d2 < 0.05f * 0.05f) {
++                t = &c;
++                break;
++            }
++            continue;
++        }
++        if (c.last + 600 < s.frame) continue;
++        if (std::fabs(c.sum - sum) > 0.25f * std::max(c.sum, sum)) continue;
++        if (d2 < best) {
++            best = d2;
++            t = &c;
++        }
++    }
++    if (!t) {
++        if (s.lantern_tracks.size() >= 2048) {
++            const uint32_t now = s.frame;
++            s.lantern_tracks.erase(std::remove_if(s.lantern_tracks.begin(), s.lantern_tracks.end(),
++                                                  [now](const State::LanternTrack& c) { return c.last + 600 < now; }),
++                                   s.lantern_tracks.end());
++            if (s.lantern_tracks.size() >= 2048) s.lantern_tracks.clear();
++        }
++        State::LanternTrack n{};
++        std::copy(w, w + 3, n.anchor);
++        std::copy(w, w + 3, n.w);
++        n.first = s.frame;
++        n.last = s.frame - 1;
++        n.flick_last = -1.0f;
++        n.sum = sum;
++        n.id = s.lantern_next_id++;
++        s.lantern_tracks.push_back(n);
++        t = &s.lantern_tracks.back();
++    }
++    if (t->last != s.frame) {
++        if (dist2(t->anchor, w) > 0.5f * 0.5f) t->mobile = true;
++        std::copy(w, w + 3, t->w);
++        // Flicker, once a frame.
++        if (s.lantern_flicker > 0.0f && !t->flickers) {
++            if (t->flick_last > 0.0f) {
++                const float step = sum - t->flick_last;
++                if (std::fabs(step) > s.lantern_flicker * std::max(sum, t->flick_last)) {
++                    const int sign = step > 0.0f ? 1 : -1;
++                    if (t->flick_sign != 0 && sign != t->flick_sign) ++t->flick_turns;
++                    t->flick_sign = sign;
++                }
++            }
++            t->flick_last = sum;
++            if (t->flick_turns >= 6) t->flickers = true;
++        }
++        t->sum = sum;
++        t->last = s.frame;
++    }
++    if (warm) t->warm = true;
++    // Carried (the hunter's torch, an enemy's): it moved over 0.5 m from where it was first seen,
++    // or it is within 1 m of a light that did (a flicker past the colour match starts a new
++    // track). Never raised: the floor is for fixtures. (bloodborne-pc-path-tracing tells the held
++    // torch by its fire effect; the floor of 2 stayed under the torch's own light, higher ones
++    // did not.)
++    // A torch held still: its flicker past the colour match starts a new track, which never
++    // moved. Within 1 m of a carried track seen in the last 2 s, with a similar colour, it takes
++    // over that track's carried latch (otherwise it became a still fire after a moment: fire
++    // lift and fixture sway moved its light and the shadows turned).
++    bool carried = t->mobile;
++    for (const auto& c : s.lantern_tracks) {
++        if (carried) break;
++        if (&c != t && c.mobile && c.last + 120 >= s.frame && dist2(c.w, w) <= 1.0f &&
++            std::fabs(c.sum - sum) <= 0.3f * std::max(c.sum, sum)) {
++            carried = true;
++            t->mobile = true;
++        }
++    }
++    const bool emitter = t->warm || t->flickers;
++    const char* why = t->warm ? "warm hue" : "flickers";
++    // Its fixture's own light: within 2 m of a still emitter, and not carried.
++    bool cluster = false;
++    if (!emitter && !carried) {
++        for (const auto& c : s.lantern_tracks) {
++            if (&c == t || c.mobile || !(c.warm || c.flickers) || c.last + 2 < s.frame) continue;
++            if (dist2(c.w, w) <= 2.0f * 2.0f) {
++                cluster = true;
++                break;
++            }
++        }
++    }
++    // BB_RT_FLAME_FX: every flame light (the Windows version's emitters: warm or flickering,
++    // a fixture's own light, a carried flame), once a frame.
++    if (fx && s.flame_fx && (emitter || cluster || carried) && t->fx_frame != s.frame) {
++        t->fx_frame = s.frame;
++        FlameEffects(s, *t, l, g, carried, sum, t->fx);
++    }
++    if (fx && s.flame_fx && (emitter || cluster || carried)) *fx = t->fx;
++    // BB_RT_RAISE_CARRIED=0: carried flames are never raised (the Windows version's floor is for
++    // fixtures). 1 (default): raised like the rest, a brighter hand torch.
++    if (carried && !s.raise_carried) return 1.0f;
++    if (!(s.lantern_min > 0.0f)) return 1.0f; // BB_RT_FILL_LAMP_MIN=0: no floor (the effects stay)
++    if (sum >= s.lantern_min) return 1.0f;   // tracked, nothing to raise
++    if (!emitter && !cluster) return 1.0f;
++    if (!emitter) why = "next to a lamp";
++    // The checkpoint and wall lanterns: the lantern hue at any brightness.
++    const bool lantern_hue = gr >= 0.7f * r && b <= 0.4f * r;
++    const float full = s.lantern_min / sum * (lantern_hue ? s.lantern_gain : 1.0f);
++    if (lantern_hue) why = "lantern";
++    if (!t->logged) {
++        t->logged = true;
++        static int printed = 0;
++        if (printed++ < 40) {
++            RtLog("Ray tracing: lamp at %.2f %.2f %.2f (colour %.3f %.3f %.3f, %.1f m, %s) raised %.1fx\n", w[0], w[1],
++                        w[2], r, gr, b, l.pos_k[3] > 0.0f ? 1.0f / std::sqrt(l.pos_k[3]) : 0.0f, why, full);
++        }
++    }
++    return full;
++}
++
+ bool EndLights(const Frame& f, std::string& error) {
+     State& s = St();
+     std::scoped_lock lock{s.mutex};
+@@ -5598,7 +6809,7 @@ bool EndLights(const Frame& f, std::string& error) {
+         static int printed = 0;
+         if (log && s.frame > 400 && printed < 60) {
+             ++printed;
+-            std::printf("Ray tracing: run end frame %u: %zu lights, sets %d (%llu bytes), local split %d, camera %d, targets %p %p\n",
++            RtLog("Ray tracing: run end frame %u: %zu lights, sets %d (%llu bytes), local split %d, camera %d, targets %p %p\n",
+                         s.frame, s.seg_lights.size(), s.sets_buf ? 1 : 0, (unsigned long long)s.sets_bytes,
+                         s.seg_local_split ? 1 : 0, s.seg_cam_valid ? 1 : 0, (__bridge void*)s.seg_diffuse,
+                         (__bridge void*)s.seg_specular);
+@@ -5647,10 +6858,10 @@ bool EndLights(const Frame& f, std::string& error) {
+             ++s.stat_fit_failed;
+             static int printed = 0;
+             if (printed++ < 4) {
+-                std::printf("Ray tracing: light view space not matched (residual %.3g); camera rows",
++                RtLog("Ray tracing: light view space not matched (residual %.3g); camera rows",
+                             best);
+-                for (float v : s.seg_cam) std::printf(" %.4g", v);
+-                std::printf("; proj %.4g %.4g %.4g %.4g\n", f.proj[0], f.proj[1], f.proj[2], f.proj[3]);
++                for (float v : s.seg_cam) RtLog(" %.4g", v);
++                RtLog("; proj %.4g %.4g %.4g %.4g\n", f.proj[0], f.proj[1], f.proj[2], f.proj[3]);
+             }
+             return false;
+         }
+@@ -5666,6 +6877,36 @@ bool EndLights(const Frame& f, std::string& error) {
+                             s.set_ids.height == depth.height;
+         std::vector<GpuLight> lights;
+         lights.reserve(s.seg_lights.size());
++        // BB_RT_CHECKPOINT_GAIN: the checkpoint lamps of this run. A lamp-model light (model 1,
++        // 3-8 m) that is blue-white itself (0.961 1.398 2.600, 6 m) or flame-coloured with a small
++        // cool glow of its own next to it: a light of up to 3 m, bluer than red, within 0.8 m
++        // (measured: 0.59 0.38 0.21 at 6 m and 0.92 0.92 1.21 at 2 m, 0.34 m below it).
++        std::vector<uint8_t> checkpoint(s.seg_lights.size(), 0);
++        if (s.checkpoint_gain > 1.0f) {
++            const auto range = [](const GameLight& x) {
++                return x.model == 2 ? x.value : (x.value > 0.0f ? 1.0f / std::sqrt(x.value) : 0.0f);
++            };
++            for (size_t i = 0; i < s.seg_lights.size(); ++i) {
++                const GameLight& a = s.seg_lights[i];
++                const float Ra = range(a);
++                if (a.model != 1 || a.spot || !(a.col[0] > 0.0f) || Ra < 3.0f || Ra > 8.0f) continue;
++                const float gr = a.col[1] / a.col[0], br = a.col[2] / a.col[0];
++                if (gr >= 1.2f && gr <= 1.9f && br >= 1.8f && br <= 3.2f && br > gr) {
++                    checkpoint[i] = 1;
++                    continue;
++                }
++                if (!(a.col[1] <= 0.9f * a.col[0] && a.col[0] > a.col[2])) continue;
++                for (size_t j = 0; j < s.seg_lights.size(); ++j) {
++                    const GameLight& c = s.seg_lights[j];
++                    if (j == i || c.spot || range(c) > 3.0f || !(c.col[2] > c.col[0])) continue;
++                    const float dx = c.pos[0] - a.pos[0], dy = c.pos[1] - a.pos[1], dz = c.pos[2] - a.pos[2];
++                    if (dx * dx + dy * dy + dz * dz <= 0.8f * 0.8f) {
++                        checkpoint[i] = 1;
++                        break;
++                    }
++                }
++            }
++        }
+         for (const GameLight& g : s.seg_lights) {
+             GpuLight l{};
+             for (int k = 0; k < 3; ++k) {
+@@ -5674,9 +6915,66 @@ bool EndLights(const Frame& f, std::string& error) {
+             }
+             const double r2 = g.model == 2 ? double(g.value) * g.value : 1.0 / double(g.value);
+             l.pos_k[3] = float(1.0 / (r2 * scale * scale));
+-            const int kind = LightKind(s, f, l, g);
++            int kind = LightKind(s, f, l, g);
++            // BB_RT_FILL_LAMP_MIN: a dim lantern raised to lamp brightness, a real source.
++            FlameFx flame;
++            float lantern = kind != 2 ? LanternScale(s, f, l, g, &flame) : 1.0f;
++            // BB_RT_CHECKPOINT_GAIN: the checkpoint lamp's blue-white light (its colour's ratios
++            // and its 6 m range; not a spot). The game fades it in as the hunter comes near and its
++            // hue shifts while it does (0.460 0.738 1.000 on the way, 0.961 1.398 2.600 lit): the
++            // ratios take both, blue over green over red.
++            // The game's 1/d² model (model 1) is the lamps' and candles'; Yharnam's many blue
++            // designer fills of 5-7 m (the moon's glow on walls) share the lamp's hue but are
++            // smooth lights (model 0): without this test they were raised too, popping up bright.
++            // BB_RT_CHECKPOINT_GAIN. The lamp's glow comes into the light lists only near it: a lamp
++            // once found stays one (a lamp-model light within 1 m of where it was found), and its
++            // gain fades in instead of switching on.
++            if (kind != 2 && s.checkpoint_gain > 1.0f && !g.spot) {
++                const float* iv = f.inv_view;
++                std::array<float, 3> w;
++                for (int k = 0; k < 3; ++k)
++                    w[k] = iv[k * 4] * l.pos_k[0] + iv[k * 4 + 1] * l.pos_k[1] + iv[k * 4 + 2] * l.pos_k[2] + iv[k * 4 + 3];
++                int known = -1;
++                for (size_t c = 0; c < s.checkpoint_lamps.size(); ++c) {
++                    const auto& cw = s.checkpoint_lamps[c].w;
++                    const float dx = cw[0] - w[0], dy = cw[1] - w[1], dz = cw[2] - w[2];
++                    if (dx * dx + dy * dy + dz * dz < 1.0f) {
++                        known = int(c);
++                        break;
++                    }
++                }
++                const bool found = checkpoint[size_t(&g - s.seg_lights.data())] != 0;
++                if (found || (known >= 0 && g.model == 1)) {
++                    if (known < 0) {
++                        if (s.checkpoint_lamps.size() >= 256) s.checkpoint_lamps.erase(s.checkpoint_lamps.begin());
++                        s.checkpoint_lamps.push_back({w, s.frame});
++                        known = int(s.checkpoint_lamps.size()) - 1;
++                        static int told = 0;
++                        if (told++ < 64) {
++                            const float R = l.pos_k[3] > 0.0f ? 1.0f / std::sqrt(l.pos_k[3]) : 0.0f;
++                            RtLog("Ray tracing: checkpoint lamp at %.2f %.2f %.2f (colour %.3f %.3f %.3f, %.1f m, model %d) "
++                                        "raised %.1fx\n",
++                                        w[0], w[1], w[2], g.col[0], g.col[1], g.col[2], R, int(g.model), s.checkpoint_gain);
++                        }
++                    }
++                    const float fade = std::clamp(float(s.frame - s.checkpoint_lamps[size_t(known)].first) /
++                                                      float(s.checkpoint_fade), 0.0f, 1.0f);
++                    // On top of the floor (BB_RT_FILL_LAMP_MIN) where it raised the lamp already.
++                    lantern = std::max(lantern, 1.0f) * (1.0f + (s.checkpoint_gain - 1.0f) * fade);
++                }
++            }
++            if (lantern > 1.0f) kind = 0;
++            // BB_RT_FLAME_FX: the flame's flicker on its (raised) colour, its sway and lift moving
++            // the light (world offset into view space). With the game's own lighting (LOOK=0) the
++            // composite adds or takes away the difference (lamp.x below or above 1).
++            const float lit = lantern * flame.k;
++            for (int k = 0; k < 3; ++k) l.col[k] *= lit;
++            for (int k = 0; k < 3; ++k) {
++                l.pos_k[k] += f.view[k * 4] * flame.o[0] + f.view[k * 4 + 1] * flame.o[1] + f.view[k * 4 + 2] * flame.o[2];
++            }
++            l.lamp[0] = lit;
+             l.col[3] = (g.model == 1 ? 1.0f : 0.0f) + 0.1f * float(kind);
+-            for (int k = 0; k < 3; ++k) l.spec[k] = g.spec[k];
++            for (int k = 0; k < 3; ++k) l.spec[k] = g.spec[k] * lit;
+             l.spec[3] = g.power;
+             l.phys[2] = l.pos_k[3]; // the game's range
+             if (direct && kind == 0) {
+@@ -5848,7 +7146,7 @@ bool EndLights(const Frame& f, std::string& error) {
+             if (dump_at > 0.0f && since >= dump_at + next * gap && next < count && !lights.empty()) {
+                 ++next;
+                 const float* iv = f.inv_view;
+-                std::printf("Ray tracing: light dump (%.3f s after the level, frame %u, %zu lights) camera %.2f %.2f %.2f: the game's R m, colour, model, kind (0 real, 1 fill, 2 the hunter's), spot, distance, world\n",
++                RtLog("Ray tracing: light dump (%.3f s after the level, frame %u, %zu lights) camera %.2f %.2f %.2f: the game's R m, colour, model, kind (0 real, 1 fill, 2 the hunter's), spot, distance, world\n",
+                             since, s.frame, lights.size(), iv[3], iv[7], iv[11]);
+                 static const float near = EnvFloat("BB_RT_LIGHT_DUMP_NEAR", 1e9f);
+                 for (const GpuLight& l : lights) {
+@@ -5861,7 +7159,7 @@ bool EndLights(const Frame& f, std::string& error) {
+                     const bool spot = l.m[12] != 0.0f || l.m[13] != 0.0f || l.m[14] != 0.0f || l.m[15] != 0.0f;
+                     float w[3];
+                     for (int r = 0; r < 3; ++r) w[r] = iv[r * 4] * v[0] + iv[r * 4 + 1] * v[1] + iv[r * 4 + 2] * v[2] + iv[r * 4 + 3];
+-                    std::printf("  L R %6.2f  col %7.3f %7.3f %7.3f  m %.0f  k %d  %s  d %6.1f  w %8.2f %8.2f %8.2f", R,
++                    RtLog("  L R %6.2f  col %7.3f %7.3f %7.3f  m %.0f  k %d  %s  d %6.1f  w %8.2f %8.2f %8.2f", R,
+                                 l.col[0], l.col[1], l.col[2], std::floor(l.col[3]), kind, spot ? "spot" : "    ", dist,
+                                 w[0], w[1], w[2]);
+                     if (spot) {
+@@ -5870,9 +7168,9 @@ bool EndLights(const Frame& f, std::string& error) {
+                         float aw[3];
+                         for (int r = 0; r < 3; ++r) aw[r] = iv[r * 4] * a3[0] + iv[r * 4 + 1] * a3[1] + iv[r * 4 + 2] * a3[2];
+                         const float al = std::sqrt(aw[0] * aw[0] + aw[1] * aw[1] + aw[2] * aw[2]);
+-                        if (al > 0.0f) std::printf("  axis %+.2f %+.2f %+.2f", aw[0] / al, aw[1] / al, aw[2] / al);
++                        if (al > 0.0f) RtLog("  axis %+.2f %+.2f %+.2f", aw[0] / al, aw[1] / al, aw[2] / al);
+                     }
+-                    std::printf("\n");
++                    RtLog("\n");
+                 }
+             }
+         }
+@@ -5882,6 +7180,7 @@ bool EndLights(const Frame& f, std::string& error) {
+         const uint64_t bytes = lights.size() * sizeof(GpuLight);
+         if (!s.lbuf[ring] || s.lbuf_bytes[ring] < s.lbuf_used + bytes) {
+             const uint64_t size = std::max<uint64_t>((s.lbuf_used + bytes) * 2, 1 << 20);
++            Bury(s, s.lbuf[ring]);
+             s.lbuf[ring] = [s.device newBufferWithLength:size options:MTLResourceStorageModeShared];
+             s.lbuf_bytes[ring] = s.lbuf[ring] ? size : 0;
+             s.lbuf_used = 0;
+@@ -5896,21 +7195,18 @@ bool EndLights(const Frame& f, std::string& error) {
+         const uint32_t w = uint32_t(depth.width), h = uint32_t(depth.height);
+         const uint32_t rw = (w + s.shadow_scale - 1) / s.shadow_scale;
+         const uint32_t rh = (h + s.shadow_scale - 1) / s.shadow_scale;
+-        if (!s.ratios[0] || s.ratios[0].width != rw || s.ratios[0].height != rh) {
+-            for (auto& t : s.ratios) t = NewTexture(s.device, MTLPixelFormatRGBA32Float, rw, rh);
+-            s.ratio_history = false;
+-        }
++        // Per size (State::sized): a frame's light runs may differ in size.
++        const uint64_t size_key = (uint64_t(rw) << 32) | rh;
++        for (int i = 0; i < 2; ++i) s.ratios[i] = Sized(s, kTexRatio0 + i, MTLPixelFormatRGBA32Float, rw, rh, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
++        s.ratio_history = s.ratio_hist[size_key];
+         id<MTLTexture> history = s.ratios[(s.frame + 1) & 1];
+         s.ratio = s.ratios[s.frame & 1];
+-        if (!s.moon_own_tex || s.moon_own_tex.width != rw || s.moon_own_tex.height != rh) {
+-            s.moon_own_tex = NewTexture(s.device, MTLPixelFormatRGBA16Float, rw, rh);
+-        }
+-        if (!s.moonlit_tex || s.moonlit_tex.width != rw || s.moonlit_tex.height != rh) {
+-            s.moonlit_tex = NewTexture(s.device, MTLPixelFormatR16Float, rw, rh);
+-        }
++        s.moon_own_tex = Sized(s, kTexMoonOwn, MTLPixelFormatRGBA16Float, rw, rh, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
++        s.moonlit_tex = Sized(s, kTexMoonlit, MTLPixelFormatR16Float, rw, rh, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+         const uint32_t tiles_x = (w + TileSize - 1) / TileSize, tiles_y = (h + TileSize - 1) / TileSize;
+         const uint64_t tiles_bytes = uint64_t(tiles_x) * tiles_y * TileWords * 4;
+         if (!s.tiles || s.tiles_bytes < tiles_bytes) {
++            Bury(s, s.tiles);
+             s.tiles = [s.device newBufferWithLength:tiles_bytes options:MTLResourceStorageModePrivate];
+             s.tiles_bytes = s.tiles ? tiles_bytes : 0;
+         }
+@@ -5966,7 +7262,26 @@ bool EndLights(const Frame& f, std::string& error) {
+         L.pad3 = s.player_light;
+         L.pad4 = s.motivated ? 1.0f : 0.0f;
+         L.direct = direct ? 1u : 0u;
+-        L.has_gnormal = direct ? (s.compare ? 2u : 1u) : 0u;
++        // BB_RT_SHADOW_GNORMAL: the light shadows' normal from the G-buffer (the normal the game
++        // lights with) in BB_RT_LOOK=0 too. The normal rebuilt from depth turned sideways on every
++        // few frames at edges (the camera's jitter moves the neighbours), the light then fell
++        // behind the surface and the pixel counted as lit: shadows of grass, cages and books
++        // blinked on and off (BB_RT_PICK: the same blocker every frame, normal -0.10 -0.05 -0.99
++        // on three frames, -0.84 0.00 -0.54 on the fourth).
++        const bool gnormal = s.shadow_gnormal && s.gbuf[0] && s.gbuf[0].width == depth.width &&
++                             s.gbuf[0].height == depth.height;
++        L.has_gnormal = direct ? (s.compare ? 2u : 1u) : (gnormal ? 1u : 0u);
++        {
++            uint32_t lamps = 0;
++            for (const GpuLight& gl : lights) lamps += gl.lamp[0] > 0.0f && std::fabs(gl.lamp[0] - 1.0f) > 0.001f ? 1u : 0u;
++            L.lamps = direct || s.seg_lights.empty() ? 0u : lamps;
++            L.lamp_gb = L.lamps != 0 && s.gbuf[0] && s.gbuf[1] && s.set_ids && s.gbuf[0].width == depth.width &&
++                                s.gbuf[0].height == depth.height && s.gbuf[1].width == depth.width &&
++                                s.gbuf[1].height == depth.height && s.set_ids.width == depth.width &&
++                                s.set_ids.height == depth.height
++                            ? 1u
++                            : 0u;
++        }
+         L.dl_spec = s.dl_spec;
+         L.dl_wrap = s.dl_wrap;
+         L.dl_clear = s.dl_clear;
+@@ -5977,17 +7292,17 @@ bool EndLights(const Frame& f, std::string& error) {
+             const float* iv = f.inv_view;
+             {
+                 const float* m2 = static_cast<const float*>(s.probe_buf.contents) + 1000;
+-                std::printf("Ray tracing: moon ray: first hit %.2f m (instance %.0f), blocked %.0f, hit at view %.2f %.2f %.2f; own moon %.3f %.3f %.3f (on %.0f); "
++                RtLog("Ray tracing: moon ray: first hit %.2f m (instance %.0f), blocked %.0f, hit at view %.2f %.2f %.2f; own moon %.3f %.3f %.3f (on %.0f); "
+                             "baked sky %.4f, game map %.2f, visibility %.2f, own ray hit %.0f\n",
+                             m2[12], m2[13], m2[14], m2[15], m2[16], m2[17], m2[18], m2[19], m2[20], m2[21], m2[22], m2[23], m2[24], m2[25]);
+             }
+             {
+                 const float* m3 = static_cast<const float*>(s.probe_buf.contents) + 1000;
+                 const long inst = long(m3[11]);
+-                std::printf("Ray tracing: probe camera ray instance %ld, pixel shader %016llx\n", inst,
++                RtLog("Ray tracing: probe camera ray instance %ld, pixel shader %016llx\n", inst,
+                             inst >= 0 && size_t(inst) < s.scene_inst_ps.size() ? (unsigned long long)s.scene_inst_ps[size_t(inst)] : 0ull);
+             }
+-            std::printf("Ray tracing: moon probe frame %.0f set %.0f fx %.2f dir %+.3f %+.3f %+.3f view %+.3f %+.3f %+.3f "
++            RtLog("Ray tracing: moon probe frame %.0f set %.0f fx %.2f dir %+.3f %+.3f %+.3f view %+.3f %+.3f %+.3f "
+                         "camera forward %+.3f %+.3f %+.3f; scene hit %.3f m, depth %.3f m (instance %.0f)\n",
+                         m[8], m[0], m[4], m[1], m[2], m[3], m[5], m[6], m[7], iv[2], iv[6], iv[10], m[9], m[10], m[11]);
+             {
+@@ -5996,18 +7311,18 @@ bool EndLights(const Frame& f, std::string& error) {
+                 const int count = int(static_cast<const float*>(s.probe_buf.contents)[1199]);
+                 for (int j = 0; j < std::min(count, 8); ++j) {
+                     const float* t = all + j * 72;
+-                    std::printf("Ray tracing: set %d: A %+.2f %+.2f %+.2f col %.3f %.3f %.3f | B %+.2f %+.2f %+.2f col %.3f %.3f %.3f | "
++                    RtLog("Ray tracing: set %d: A %+.2f %+.2f %+.2f col %.3f %.3f %.3f | B %+.2f %+.2f %+.2f col %.3f %.3f %.3f | "
+                                 "C %+.2f %+.2f %+.2f col %.3f %.3f %.3f | D %+.2f %+.2f %+.2f col %.3f %.3f %.3f | flags %.0f %.0f | mask %.2f %.2f %.2f %.2f | [60] %.2f %.2f %.2f %.2f\n",
+                                 j, t[0], t[1], t[2], t[16], t[17], t[18], t[4], t[5], t[6], t[20], t[21], t[22], t[8], t[9], t[10],
+                                 t[24], t[25], t[26], t[12], t[13], t[14], t[28], t[29], t[30], t[64], t[65], t[68], t[69], t[70], t[71],
+                                 t[60], t[61], t[62], t[63]);
+                 }
+-                std::printf("Ray tracing: light set (72 floats):");
+-                for (int k = 0; k < 72; ++k) std::printf("%s%.3f", k % 4 == 0 ? (k % 16 == 0 ? "\n   " : " | ") : " ", st[k]);
+-                std::printf("\n");
++                RtLog("Ray tracing: light set (72 floats):");
++                for (int k = 0; k < 72; ++k) RtLog("%s%.3f", k % 4 == 0 ? (k % 16 == 0 ? "\n   " : " | ") : " ", st[k]);
++                RtLog("\n");
+             }
+             const float* q = static_cast<const float*>(s.probe_buf.contents);
+-            std::printf("Ray tracing: share probe visible %.3f of %.4f (%.4f lit, %.0f traced), %0.f tile lights\n", q[4], q[5], q[6], q[7], q[0]);
++            RtLog("Ray tracing: share probe visible %.3f of %.4f (%.4f lit, %.0f traced), %0.f tile lights\n", q[4], q[5], q[6], q[7], q[0]);
+         }
+         L.dl_clear_max = s.dl_clear_max;
+         L.moon_max = s.moon_max;
+@@ -6054,6 +7369,7 @@ bool EndLights(const Frame& f, std::string& error) {
+             }
+             if (!wl.empty()) {
+                 if (!s.window_lights[ring]) {
++                    Bury(s, s.window_lights[ring]);
+                     s.window_lights[ring] = [s.device newBufferWithLength:16 * sizeof(WindowLightHost)
+                                                                   options:MTLResourceStorageModeShared];
+                 }
+@@ -6085,6 +7401,7 @@ bool EndLights(const Frame& f, std::string& error) {
+         s.prev_size[0] = float(w);
+         s.prev_size[1] = float(h);
+         s.ratio_history = f.camera_valid;
++        s.ratio_hist[size_key] = s.ratio_history;
+         const uint32_t base = (s.frame % SampleFrames) * SamplesPerFrame;
+         const bool timing = s.timing;
+         {
+@@ -6114,12 +7431,13 @@ bool EndLights(const Frame& f, std::string& error) {
+             [enc setTexture:history atIndex:2];
+             [enc setTexture:has_sets ? s.set_ids : s.ratio atIndex:3];
+             [enc setTexture:L.has_mask ? s.moon_mask : s.ratio atIndex:4];
+-            [enc setTexture:direct ? s.gbuf[0] : history atIndex:5];
++            [enc setTexture:L.has_gnormal != 0u ? s.gbuf[0] : history atIndex:5];
+             [enc setBuffer:has_sets ? s.sets_buf : s.lbuf[ring] offset:has_sets ? s.sets_offset : 0 atIndex:6];
+             if (has_sets) [enc useResource:s.sets_buf usage:MTLResourceUsageRead];
+             [enc setBuffer:s.inst_recs[ring] offset:0 atIndex:7];
+             [enc setBuffer:s.tex_table[ring] offset:0 atIndex:8];
+             if (!s.probe_buf) {
++                Bury(s, s.probe_buf);
+                 s.probe_buf = [s.device newBufferWithLength:8192 options:MTLResourceStorageModeShared];
+                 std::memset(s.probe_buf.contents, 0, 8192);
+             }
+@@ -6127,6 +7445,45 @@ bool EndLights(const Frame& f, std::string& error) {
+             [enc setTexture:s.moon_own_tex ? s.moon_own_tex : s.ratio atIndex:6];
+             [enc setTexture:L.has_extra ? s.gbuf_extra : s.ratio atIndex:7];
+             [enc setBuffer:L.window_count && s.window_lights[ring] ? s.window_lights[ring] : s.probe_buf offset:0 atIndex:11];
++            {
++                // BB_RT_PICK: the screen centre's record into this ring slot, from BB_RT_PICK s on.
++                if (!s.pick_buf) {
++                    s.pick_buf = [s.device newBufferWithLength:Ring * PickSlot * 4 options:MTLResourceStorageModeShared];
++                    std::memset(s.pick_buf.contents, 0, Ring * PickSlot * 4);
++                }
++                uint32_t pk[4] = {0u, ~0u, ~0u, 0u};
++                if (s.pick_at > 0.0f && s.pick_logged < s.pick_frames) {
++                    int confirmed = 0;
++                    const unsigned long long anchor = bbgpu_level_anchor_us(&confirmed);
++                    timespec ts;
++                    clock_gettime(CLOCK_MONOTONIC, &ts);
++                    const double since = (double(ts.tv_sec) * 1e6 + ts.tv_nsec / 1e3 - double(anchor)) / 1e6;
++                    if (since >= s.pick_at) {
++                        // Search for a blinking pixel (mode 2) until one is found (this slot's
++                        // frame is done), then record it every frame (mode 1).
++                        auto* slots = static_cast<uint32_t*>(s.pick_buf.contents);
++                        if (s.pick_x < 0) {
++                            const uint32_t v = slots[ring * PickSlot + 248];
++                            if (v != 0u) {
++                                s.pick_x = int((v - 1u) & 0xFFFFu);
++                                s.pick_y = int((v - 1u) >> 16);
++                                for (uint32_t k = 0; k < Ring; ++k) slots[k * PickSlot + 248] = 0u;
++                                RtLog("Ray tracing: pick: blinking pixel %d,%d (shadow grid %ux%u) found at frame %u, recorded from here\n",
++                                      s.pick_x, s.pick_y, rw, rh, s.frame);
++                            }
++                        }
++                        if (s.pick_x >= 0) {
++                            pk[0] = 1u;
++                            pk[1] = uint32_t(s.pick_x);
++                            pk[2] = uint32_t(s.pick_y);
++                        } else {
++                            pk[0] = 2u;
++                        }
++                    }
++                }
++                [enc setBuffer:s.pick_buf offset:ring * PickSlot * 4 atIndex:12];
++                [enc setBytes:pk length:sizeof(pk) atIndex:13];
++            }
+             [enc setTexture:s.moonlit_tex atIndex:8];
+             s.moonlit_frame = s.frame;
+             for (id<MTLResource> r in s.scene_alpha) {
+@@ -6141,6 +7498,7 @@ bool EndLights(const Frame& f, std::string& error) {
+             [enc setBuffer:s.tiles offset:0 atIndex:3];
+             [enc setBytes:&P length:sizeof(P) atIndex:4];
+             if (!s.shadow_counts) {
++                Bury(s, s.shadow_counts);
+                 s.shadow_counts = [s.device newBufferWithLength:32 * Ring options:MTLResourceStorageModeShared];
+                 std::memset(s.shadow_counts.contents, 0, 32 * Ring);
+             }
+@@ -6156,10 +7514,23 @@ bool EndLights(const Frame& f, std::string& error) {
+             [enc dispatchThreads:MTLSizeMake(rw, rh, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+             // RT reflections (glossy pixels), at the shadows' resolution.
+             if (do_refl) {
+-                if (!s.refls[0] || s.refls[0].width != rw || s.refls[0].height != rh) {
+-                    for (auto& t : s.refls) t = NewTexture(s.device, MTLPixelFormatRGBA16Float, rw, rh);
+-                    s.refl_history = false;
++                // Their own encoder, for their own GPU time (samples 16-17).
++                [enc endEncoding];
++                if (timing) {
++                    MTLComputePassDescriptor* pd = [MTLComputePassDescriptor computePassDescriptor];
++                    pd.sampleBufferAttachments[0].sampleBuffer = s.samples;
++                    pd.sampleBufferAttachments[0].startOfEncoderSampleIndex = base + 16;
++                    pd.sampleBufferAttachments[0].endOfEncoderSampleIndex = base + 17;
++                    enc = [cmd computeCommandEncoderWithDescriptor:pd];
++                } else {
++                    enc = [cmd computeCommandEncoder];
+                 }
++                enc.label = @"bbnr rt reflections";
++                if (has_sets) [enc useResource:s.sets_buf usage:MTLResourceUsageRead];
++                for (id<MTLResource> r in s.scene_alpha) [enc useResource:r usage:MTLResourceUsageRead];
++                for (id<MTLAccelerationStructure> blas in s.scene_blas) [enc useResource:blas usage:MTLResourceUsageRead];
++                for (int i = 0; i < 2; ++i) s.refls[i] = Sized(s, kTexRefl0 + i, MTLPixelFormatRGBA16Float, rw, rh, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
++                s.refl_history = s.refl_hist[size_key];
+                 ReflParams RP{};
+                 std::copy(f.inv_view, f.inv_view + 12, RP.inv_view);
+                 std::copy(L.prev_view, L.prev_view + 12, RP.prev_view);
+@@ -6206,6 +7577,7 @@ bool EndLights(const Frame& f, std::string& error) {
+                 [enc setBuffer:s.sky_acc offset:0 atIndex:8];
+                 [enc dispatchThreads:MTLSizeMake(rw, rh, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                 s.refl_history = true;
++                s.refl_hist[size_key] = true;
+                 ++s.stat_refl_frames;
+             }
+             [enc endEncoding];
+@@ -6240,13 +7612,14 @@ bool EndLights(const Frame& f, std::string& error) {
+                                                (s.debug_mode >= 19 && s.debug_mode <= 26) || s.debug_mode == 33
+                                            ? s.debug_mode : (s.refl_split ? 2 : 0))};
+             [enc setFragmentTexture:do_refl ? s.refls[s.frame & 1] : s.ratio atIndex:6];
+-            const bool gb = do_refl || direct;
++            const bool gb = do_refl || direct || L.lamp_gb != 0;
+             [enc setFragmentTexture:gb ? s.gbuf[0] : s.ratio atIndex:7];
+             [enc setFragmentTexture:gb ? s.gbuf[1] : s.ratio atIndex:8];
+             [enc setFragmentTexture:gb ? s.set_ids : s.ratio atIndex:9];
+             [enc setFragmentBuffer:s.lbuf[ring] offset:offset atIndex:3];
+             [enc setFragmentBuffer:s.tiles offset:0 atIndex:4];
+             if (!s.ncount) {
++                Bury(s, s.ncount);
+                 s.ncount = [s.device newBufferWithLength:(32 + 48 * 4) * 4 options:MTLResourceStorageModeShared];
+                 std::memset(s.ncount.contents, 0, (32 + 48 * 4) * 4);
+             }
+@@ -6260,21 +7633,49 @@ bool EndLights(const Frame& f, std::string& error) {
+         if (timing) {
+             id<MTLCounterSampleBuffer> samples = s.samples;
+             const double tick = s.tick_ns;
++            const bool refl_timed = do_refl;
+             [cmd addCompletedHandler:^(id<MTLCommandBuffer>) {
+-                NSData* data = [samples resolveCounterRange:NSMakeRange(base + 8, 4)];
+-                if (!data || data.length < 4 * sizeof(MTLCounterResultTimestamp)) return;
++                // Samples 8-9 (shadows), 10-11 (composite), 16-17 (reflections, if they ran).
++                NSData* data = [samples resolveCounterRange:NSMakeRange(base + 8, 10)];
++                if (!data || data.length < 10 * sizeof(MTLCounterResultTimestamp)) return;
+                 const auto* ts = static_cast<const MTLCounterResultTimestamp*>(data.bytes);
+                 State& st = St();
+                 std::scoped_lock l{st.mutex};
+-                for (int i = 0; i < 2; ++i) {
+-                    const uint64_t a0 = ts[i * 2].timestamp, b0 = ts[i * 2 + 1].timestamp;
++                for (int i = 0; i < 3; ++i) {
++                    if (i == 2 && !refl_timed) {
++                        st.gpu_last[8] = 0;
++                        break;
++                    }
++                    const int at = i == 2 ? 8 : i * 2;
++                    const uint64_t a0 = ts[at].timestamp, b0 = ts[at + 1].timestamp;
+                     if (a0 != MTLCounterErrorValue && b0 != MTLCounterErrorValue && b0 >= a0) {
+-                        st.gpu_light_ms[i] += double(b0 - a0) * tick / 1.0e6;
++                        const double ms = double(b0 - a0) * tick / 1.0e6;
++                        st.gpu_light_ms[i] += ms;
++                        st.gpu_last[6 + i] = ms;
+                     }
+                 }
++                if (refl_timed) ++st.gpu_refl_runs;
+                 ++st.gpu_light_frames;
+             }];
+         }
++        if (s.pick_at > 0.0f) {
++            // BB_RT_PICK: this frame's lights for the per-light counts (world position as BB_RT_LIGHT_DUMP).
++            auto& pl = s.pick_lights[ring];
++            pl.clear();
++            const float* iv = f.inv_view;
++            for (const GpuLight& l : lights) {
++                State::PickLight p{};
++                const float* v = l.pos_k;
++                for (int r = 0; r < 3; ++r) {
++                    p.w[r] = iv[r * 4] * v[0] + iv[r * 4 + 1] * v[1] + iv[r * 4 + 2] * v[2] + iv[r * 4 + 3];
++                    p.col[r] = l.col[r];
++                }
++                p.range = l.phys[2] > 0.0f ? 1.0f / std::sqrt(l.phys[2]) : -1.0f;
++                p.lamp = l.lamp[0];
++                p.kind = uint32_t(std::lround((l.col[3] - std::floor(l.col[3])) * 10.0f));
++                pl.push_back(p);
++            }
++        }
+         s.dbg_light_offset = offset;
+         s.dbg_light_count = light_count;
+         s.lights_frame = s.frame;
+@@ -6334,6 +7735,6 @@ float Exposure() {
+     auto& s = BbRt::St();
+     const bool paused = !s.paused.load();
+     s.paused.store(paused);
+-    std::printf("Ray tracing: %s (F9)\n", paused ? "off, the game's lighting" : "on");
++    BbRt::RtLog("Ray tracing: %s (F9)\n", paused ? "off, the game's lighting" : "on");
+     std::fflush(stdout);
+ }
