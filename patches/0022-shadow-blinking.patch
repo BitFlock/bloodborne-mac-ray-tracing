@@ -1,0 +1,69 @@
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index c6a7bf4..b5626ad 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -4833,6 +4833,18 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
+             ++proxy_samples;
+             continue;
+         }
++#if BB_METAL_BACKEND
++        // bloodborne-mac-rt: the textures ray tracing reads, as BindTextures notes them (a set holds
++        // one binding per image): without this, a draw bound from its memoized set had no alpha
++        // texture that frame, its rays lost the alpha test (mask 2, out of the light shadows) and
++        // its shadow blinked; the light shaders' normal and moon mask went missing the same way.
++        if (stage.sw_stage == Shader::SwStage::Fragment) {
++            if (s32(i) == stage.rt_alpha_image) rt_alpha_image_id = entry.id;
++            if (s32(i) == stage.rt_albedo_image) rt_albedo_image_id = entry.id;
++            if (rt_dir_sets >= 0 && i == 4 && stage.pgm_hash == rt_light_ps) rt_moon_mask_id = entry.id;
++            if (rt_light_shader && i < 8 && stage.pgm_hash == rt_light_ps) rt_light_img_id[i] = entry.id;
++        }
++#endif
+         barrier |= runtime.Transit(&image, ImageAccess::Sampled, entry.range);
+         image_infos.push_back({.view = entry.view, .layout = runtime.BindingLayout(image)});
+     }
+diff --git a/gpu/shim/bbnr_rt.mm b/gpu/shim/bbnr_rt.mm
+index 6cc2125..fae30d5 100644
+--- a/gpu/shim/bbnr_rt.mm
++++ b/gpu/shim/bbnr_rt.mm
+@@ -3415,6 +3415,7 @@ int EnvInt(const char* name, int fallback) {
+     uint64_t stat_dyn_full[5]{}, stat_dyn_first = 0;
+     // BB_RT_PICK=<seconds after the level's first frame>: from then, BB_RT_PICK_FRAMES frames (240) of
+     // the light shadow rays at the screen's centre, one line a frame (PickLog).
++    bool shadow_gnormal = true; ///< BB_RT_SHADOW_GNORMAL
+     float pick_at = 0.0f;
+     int pick_frames = 240, pick_logged = 0;
+     int pick_x = -1, pick_y = -1; ///< the pixel found blinking (the shadow grid), -1: still searching
+@@ -3617,6 +3618,7 @@ bool Ready(void* device_handle) {
+         s.debug_gain = EnvFloat("BB_RT_DEBUG_GAIN", 0.15f);
+         s.blas_cache = EnvInt("BB_RT_BLAS_CACHE", 1);
+         s.dyn_rebuild = std::max(1, EnvInt("BB_RT_DYN_REBUILD", 30));
++        s.shadow_gnormal = EnvInt("BB_RT_SHADOW_GNORMAL", 1) != 0;
+         s.pick_at = std::max(0.0f, EnvFloat("BB_RT_PICK", 0.0f));
+         s.pick_frames = std::max(1, EnvInt("BB_RT_PICK_FRAMES", 240));
+         // BB_RT_PICK_PX=x,y: record this pixel of the shadow grid (no search).
+@@ -7260,7 +7262,15 @@ bool EndLights(const Frame& f, std::string& error) {
+         L.pad3 = s.player_light;
+         L.pad4 = s.motivated ? 1.0f : 0.0f;
+         L.direct = direct ? 1u : 0u;
+-        L.has_gnormal = direct ? (s.compare ? 2u : 1u) : 0u;
++        // BB_RT_SHADOW_GNORMAL: the light shadows' normal from the G-buffer (the normal the game
++        // lights with) in BB_RT_LOOK=0 too. The normal rebuilt from depth turned sideways on every
++        // few frames at edges (the camera's jitter moves the neighbours), the light then fell
++        // behind the surface and the pixel counted as lit: shadows of grass, cages and books
++        // blinked on and off (BB_RT_PICK: the same blocker every frame, normal -0.10 -0.05 -0.99
++        // on three frames, -0.84 0.00 -0.54 on the fourth).
++        const bool gnormal = s.shadow_gnormal && s.gbuf[0] && s.gbuf[0].width == depth.width &&
++                             s.gbuf[0].height == depth.height;
++        L.has_gnormal = direct ? (s.compare ? 2u : 1u) : (gnormal ? 1u : 0u);
+         {
+             uint32_t lamps = 0;
+             for (const GpuLight& gl : lights) lamps += gl.lamp[0] > 0.0f && std::fabs(gl.lamp[0] - 1.0f) > 0.001f ? 1u : 0u;
+@@ -7421,7 +7431,7 @@ bool EndLights(const Frame& f, std::string& error) {
+             [enc setTexture:history atIndex:2];
+             [enc setTexture:has_sets ? s.set_ids : s.ratio atIndex:3];
+             [enc setTexture:L.has_mask ? s.moon_mask : s.ratio atIndex:4];
+-            [enc setTexture:direct ? s.gbuf[0] : history atIndex:5];
++            [enc setTexture:L.has_gnormal != 0u ? s.gbuf[0] : history atIndex:5];
+             [enc setBuffer:has_sets ? s.sets_buf : s.lbuf[ring] offset:has_sets ? s.sets_offset : 0 atIndex:6];
+             if (has_sets) [enc useResource:s.sets_buf usage:MTLResourceUsageRead];
+             [enc setBuffer:s.inst_recs[ring] offset:0 atIndex:7];

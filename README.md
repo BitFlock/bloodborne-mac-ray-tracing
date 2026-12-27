@@ -27,7 +27,7 @@ were ported to Metal here.
 
 ## This fork
 
-Fixes and additions on top of the ray tracing patch (`0001`), as patches `0002` to `0020`.
+Fixes and additions on top of the ray tracing patch (`0001`), as patches `0002` to `0022`.
 `scripts/setup.sh` applies all of them.
 
 **Fixes**
@@ -36,6 +36,10 @@ Fixes and additions on top of the ray tracing patch (`0001`), as patches `0002` 
 - Hangs with `BB_RT_SHADOWS=0` and where the game draws a water mirror.
 - GPU resources freed or overwritten while the GPU still used them.
 - A torch held still could cast its shadows the wrong way.
+- Shadows of alpha-tested objects (grass, lamp cages, cloth) blinked on and off: a draw whose
+  textures were bound from the memoized set lost its alpha texture for that frame and left the
+  light shadows. With `BB_RT_LOOK=0` the light shadows also use the G-buffer normal, as
+  `BB_RT_LOOK=1` does: the normal rebuilt from depth flipped at edges and dropped the light.
 
 **Additions**
 
@@ -78,6 +82,10 @@ Fixes and additions on top of the ray tracing patch (`0001`), as patches `0002` 
 | `BB_RT_REFIT_STAGGER` | 1 | Spread animated models' periodic rebuilds over `BB_RT_DYN_REBUILD` frames. 0: off |
 | `BB_RT_REBUILD_BUDGET` | 1048576 | Triangles of full BLAS builds a frame; the rest wait a frame. 0: no limit |
 | `BB_RT_BLAS_MB` | 4096 | BLAS cache size (MiB); over it the least recently drawn entries go. 0: no cap |
+| `BB_RT_SHADOW_GNORMAL` | 1 | Light shadows use the G-buffer normal with `BB_RT_LOOK=0` too. 0: the normal rebuilt from depth |
+| `BB_RT_PICK` | 0 | Debug: from this many seconds after a level loads, log the light shadow rays per frame (per light, per blocking object, and one pixel). 0: off, no probe code on the GPU |
+| `BB_RT_PICK_FRAMES` | 240 | Debug: frames `BB_RT_PICK` logs |
+| `BB_RT_PICK_PX` | – | Debug: the pixel `BB_RT_PICK` records (`x,y` in the shadow pass's grid); unset: the first pixel found blinking |
 | `BB_METAL_QUEUE_DEPTH` | 1024 | Command buffers Metal's queue may hold |
 
 The flicker and sway defaults come from bloodborne-pc-path-tracing, whose soft light sources and

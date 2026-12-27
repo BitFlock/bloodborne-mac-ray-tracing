@@ -115,6 +115,12 @@ The user's shell is fish: commands for the user to run go in fish syntax.
   across loads, so positions cannot identify a lamp between sessions.
 - `BB_RT_DEBUG=7` draws a disc at every light, `6` the visible share, `14` local lights, `18`
   light classes.
+- Shadows that blink or vanish: `BB_RT_PICK=<s>` (patch `0021`) logs, per frame, each light's
+  pixels reached, traced, blocked and untraced, the objects whose blocked rays jumped (with
+  their kind, BLAS frame and ray mask, or "NOT in this frame's TLAS"), and one pixel's rays (the
+  first found flipping on the same surface, or `BB_RT_PICK_PX=x,y`). The user need not aim:
+  the per-light and per-object lines cover the whole screen. A third-person camera puts the
+  hunter at the screen's centre, so a fixed centre pixel is useless.
 - A hang: the log has a `GPU watchdog` line ("threads are waiting for each other": CPU side;
   "the GPU is stuck": GPU side). Sample the game process with
   `sample $(pgrep -x bb-probe) 10 -file "$TMPDIR/bb-sample.txt"` while it hangs (the launcher
