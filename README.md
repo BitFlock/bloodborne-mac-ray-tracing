@@ -72,7 +72,8 @@ so it can be turned off on its own.
 | `BB_RT_LAMP_HUE` | 1 | Warm lamp lights bluer than a flame take the flame's hue at the same brightness (with `BB_RT_LOOK=0`: the share the lamp floor adds). 0: the game's colour |
 | `BB_RT_AMBIENT_WARM` | 0 | Share of the warm part of the game's baked ambient kept (baked lamp glow), when above `BB_RT_AMBIENT`; the cool part keeps `BB_RT_AMBIENT`. 0: off |
 | `BB_RT_KEEP_DIST` | 40 | Static geometry out of view stays in the ray-traced scene while the camera is within this many metres of where it was drawn, however long ago. 0: 10 s (`BB_RT_KEEP`) |
-| `BB_RT_FOG_LAMP_MODE` | 1 | The haze around lamps (`BB_RT_FOG_LAMPS`): 0 ray-marched as upstream (grainy, a torch's haze trails); 1 the same with a steadier jitter and its history clipped to the current frame (less grain, no trail); 2 a halo without shadow rays at fixed samples (no grain, no trail, no shafts) |
+| `BB_RT_FOG_LAMP_MODE` | 1 | The haze around lamps (`BB_RT_FOG_LAMPS`): 0 ray-marched as upstream (grainy, a torch's haze trails); 1 the same with a steadier jitter and its history clipped to the current frame (less grain, no trail); 2 a halo round each light, without shadow rays, at fixed samples (no grain, no trail, no shafts) |
+| `BB_RT_FOG_HALO_R` | 1 | Mode 2: the halo's radius round the light (m) |
 | `BB_RT_SHADOW_CLAMP` | 1 | Light and moon shadow history clamped to the current frame's neighbourhood: edges stay steady, moving shadows do not trail. 0: plain history |
 | `BB_RT_MOON_SEED_STATIC` | 1 | The moon's soft-shadow sample fixed per pixel instead of new each frame. 0: new each frame |
 | `BB_RT_SHADOW_GNORMAL` | 1 | Light shadows use the G-buffer normal with `BB_RT_LOOK=0` too. 0: the normal rebuilt from depth |
