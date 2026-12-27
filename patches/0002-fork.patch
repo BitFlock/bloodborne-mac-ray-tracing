@@ -95,7 +95,7 @@ index 4e0c546..6a2c08b 100644
  /// One G-buffer draw whose clip positions object motion stored this frame: position of index
  /// `i` of instance `k` at positions[store + i + slot_bias + k * vertices].
 diff --git a/gpu/shim/bbnr_rt.mm b/gpu/shim/bbnr_rt.mm
-index d941071..0a87d6c 100644
+index d941071..1817dd1 100644
 --- a/gpu/shim/bbnr_rt.mm
 +++ b/gpu/shim/bbnr_rt.mm
 @@ -10,6 +10,7 @@
@@ -613,7 +613,7 @@ index d941071..0a87d6c 100644
      float moon_haze_open; // the moon's way out to the open sky within this (m): an arch, not a hall's middle
 -    float pad_h2, pad_h3;
 +    uint lamp_mode;      // BB_RT_FOG_LAMP_MODE: 0 ray-marched, 1 repaired (steady jitter, clamped history), 2 halo
-+    float halo_r;        // BB_RT_FOG_HALO_R: mode 2, the halo's radius round the light (m)
++    float pad_h3;
  };
  
  // 1/r² of a light's haze sphere: its game range x lamp_r, at most lamp_r_max m.
@@ -625,29 +625,17 @@ index d941071..0a87d6c 100644
      if (F.light_count > 0 && F.lamp_density > 0.0f) {
          uint ids[4];
          float ta[4], tb[4], wt[4];
-@@ -2023,23 +2373,46 @@ kernel void rt_fogshafts(depth2d<float, access::read> depth [[texture(0)]],
+@@ -2023,9 +2373,20 @@ kernel void rt_fogshafts(depth2d<float, access::read> depth [[texture(0)]],
              device const GpuLight& l = lights[ids[j]];
              const float3 c = l.pos_k.xyz;
              const float k = lamp_k(l, F);
 -            const uint steps = max(F.lamp_steps, 1u);
--            const float dt = (tb[j] - ta[j]) / float(steps);
--            const float jit = rnd(seed2);
 +            // BB_RT_FOG_LAMP_MODE 2 (halo): 4x the steps at their midpoints and no shadow rays, the
 +            // same every frame (no noise, no history to trail a torch). 1: interleaved gradient noise
 +            // turned each frame, offset per light (white noise left grain even at 12 steps).
-+            // Mode 2: a Gaussian of radius halo_r round the light, over the part of the ray near it
-+            // (over the light's whole sphere it lit 8 m of air round a torch, behind walls too, as a
-+            // flat patch with hard edges where the depth jumped).
-+            float t0 = ta[j], t1 = tb[j];
-+            const float hr = max(F.halo_r, 0.05f);
-+            if (F.lamp_mode == 2u) {
-+                const float tc = dot(c, dir);
-+                t0 = max(t0, tc - 3.0f * hr);
-+                t1 = min(t1, tc + 3.0f * hr);
-+                if (t1 <= t0) continue;
-+            }
 +            const uint steps = max(F.lamp_steps, 1u) * (F.lamp_mode == 2u ? 4u : 1u);
-+            const float dt = (t1 - t0) / float(steps);
+             const float dt = (tb[j] - ta[j]) / float(steps);
+-            const float jit = rnd(seed2);
 +            float jit;
 +            if (F.lamp_mode == 2u) {
 +                jit = 0.5f;
@@ -659,17 +647,8 @@ index d941071..0a87d6c 100644
 +            }
              float3 acc = float3(0.0f);
              for (uint st = 0; st < steps; ++st) {
--                const float t = ta[j] + (float(st) + jit) * dt;
-+                const float t = t0 + (float(st) + jit) * dt;
-                 const float3 pt = dir * t;
-                 const float3 dl = c - pt;
-                 const float d2 = dot(dl, dl);
-                 if (!(d2 * k < 1.0f)) continue;
-                 // Inside the source the haze is no brighter than at its edge (0.25 m).
--                const float f = light_falloff(l, max(d2, 0.0625f)) * light_cone(l, pt);
-+                float f = light_falloff(l, max(d2, 0.0625f)) * light_cone(l, pt);
-+                if (F.lamp_mode == 2u) f *= exp(-d2 / (hr * hr));
-                 if (f <= 0.0f) continue;
+                 const float t = ta[j] + (float(st) + jit) * dt;
+@@ -2039,7 +2400,7 @@ kernel void rt_fogshafts(depth2d<float, access::read> depth [[texture(0)]],
                  const float dist = sqrt(d2);
                  const float3 ld = dl / max(dist, 1e-4f);
                  const float reach = dist - F.clear;
@@ -678,7 +657,7 @@ index d941071..0a87d6c 100644
                      ray q;
                      q.origin = pt;
                      q.direction = ld;
-@@ -2052,6 +2425,10 @@ kernel void rt_fogshafts(depth2d<float, access::read> depth [[texture(0)]],
+@@ -2052,6 +2413,10 @@ kernel void rt_fogshafts(depth2d<float, access::read> depth [[texture(0)]],
              scat += acc * dt;
          }
          scat *= F.lamp_density;
@@ -689,7 +668,7 @@ index d941071..0a87d6c 100644
      }
      // Window beams: the air inside each pane's prism scatters the moon that the same rays as the
      // surfaces' let through (the tracery's shadows hang in the air too).
-@@ -2226,12 +2603,73 @@ kernel void rt_fogshafts(depth2d<float, access::read> depth [[texture(0)]],
+@@ -2226,12 +2591,73 @@ kernel void rt_fogshafts(depth2d<float, access::read> depth [[texture(0)]],
                  if ((z == 0.0f && h.y == 0.0f) || (z > 0.0f && abs(h.y - pv.z) < 0.05f * pv.z + 0.1f)) {
                      lit = mix(h.x, lit, 0.125f);
                      const float3 hs = scat_hist.read(uint2(hp)).rgb;
@@ -764,7 +743,7 @@ index d941071..0a87d6c 100644
      scat_out.write(float4(all(isfinite(scat)) ? min(scat, float3(64.0f)) : float3(0.0f), 0.0f), gid);
  }
  
-@@ -2598,12 +3036,15 @@ kernel void rt_dnprep(depth2d<float, access::read> depth [[texture(0)]],
+@@ -2598,12 +3024,15 @@ kernel void rt_dnprep(depth2d<float, access::read> depth [[texture(0)]],
      float moon_key;
      uint32_t window_count;
      float window_tint, window_beyond;
@@ -782,7 +761,7 @@ index d941071..0a87d6c 100644
  
  struct GpuLight {
      float pos_k[4];
-@@ -2611,8 +3052,9 @@ kernel void rt_dnprep(depth2d<float, access::read> depth [[texture(0)]],
+@@ -2611,8 +3040,9 @@ kernel void rt_dnprep(depth2d<float, access::read> depth [[texture(0)]],
      float m[16];
      float spec[4];
      float phys[4];
@@ -793,18 +772,18 @@ index d941071..0a87d6c 100644
  
  constexpr uint32_t TileSize = 16, TileWords = 512;
  
-@@ -2677,7 +3119,9 @@ kernel void rt_dnprep(depth2d<float, access::read> depth [[texture(0)]],
+@@ -2677,7 +3107,9 @@ kernel void rt_dnprep(depth2d<float, access::read> depth [[texture(0)]],
      uint32_t window_steps;
      float moon_haze, moon_haze_g, moon_haze_dist;
      uint32_t moon_haze_steps;
 -    float moon_haze_sky, moon_haze_open, pad_h2, pad_h3;
 +    float moon_haze_sky, moon_haze_open;
 +    uint32_t lamp_mode;
-+    float halo_r;
++    float pad_h3;
  };
  static_assert(sizeof(FogParams) == 304);
  
-@@ -2712,9 +3156,25 @@ int EnvInt(const char* name, int fallback) {
+@@ -2712,9 +3144,25 @@ int EnvInt(const char* name, int fallback) {
  }
  
  constexpr uint32_t Pad = 1u << 20;      // view positions before slot 0: negative slot biases
@@ -833,7 +812,7 @@ index d941071..0a87d6c 100644
  
  struct State {
      std::mutex mutex;
-@@ -2727,6 +3187,12 @@ int EnvInt(const char* name, int fallback) {
+@@ -2727,6 +3175,12 @@ int EnvInt(const char* name, int fallback) {
      id<MTLBuffer> ncount;         ///< BB_RT_DEBUG=26 counters, then BB_RT_COMPARE's grid
      int compare = 0;
      id<MTLComputePipelineState> p_lcull, p_shadow, p_sdebug, p_ldebug, p_skymean;
@@ -846,7 +825,7 @@ index d941071..0a87d6c 100644
      id<MTLBuffer> sky_acc;
      float sky_gain = 1.0f;
      id<MTLFunction> f_lcomp_vs, f_lcomp_fs;
-@@ -2774,7 +3240,8 @@ int EnvInt(const char* name, int fallback) {
+@@ -2774,7 +3228,8 @@ int EnvInt(const char* name, int fallback) {
      int fit_flip = -1;
      uint64_t stat_lights = 0, stat_segments = 0, stat_rejected = 0, stat_light_draws = 0,
               stat_light_frames = 0, stat_fit_failed = 0;
@@ -856,7 +835,7 @@ index d941071..0a87d6c 100644
      id<MTLBuffer> shadow_counts; ///< per ring slot: lit pixels, rays, blocked, ratio < 0.5, < 0.9, tile lights
      uint64_t shadow_sum[6]{};
      uint64_t gpu_light_frames = 0;
-@@ -2790,10 +3257,21 @@ int EnvInt(const char* name, int fallback) {
+@@ -2790,10 +3245,21 @@ int EnvInt(const char* name, int fallback) {
          id<MTLAccelerationStructure> blas; ///< static: built once in the view space of `built_frame`
          float inv_view[12]{};              ///< that frame's view to world
          uint32_t triangles = 0, built_frame = 0, used_frame = 0;
@@ -878,7 +857,7 @@ index d941071..0a87d6c 100644
          id<MTLBuffer> uvs;         ///< alpha tested: the UVs of each triangle corner (half2)
          uint32_t uv_tris = 0;
          // Kept in view (BB_RT_KEEP): the static instance's last state, and the frames it was drawn.
-@@ -2803,7 +3281,23 @@ int EnvInt(const char* name, int fallback) {
+@@ -2803,7 +3269,23 @@ int EnvInt(const char* name, int fallback) {
          id<MTLTexture> inst_tex, inst_albedo;
      };
      std::unordered_map<uint64_t, Entry> cache;
@@ -903,7 +882,7 @@ index d941071..0a87d6c 100644
      std::vector<std::pair<uint32_t, id<MTLBuffer>>> retired_uvs;
      id<MTLComputePipelineState> p_uvgather;
      id<MTLBuffer> inst_recs[Ring], tex_table[Ring];
-@@ -2821,15 +3315,19 @@ int EnvInt(const char* name, int fallback) {
+@@ -2821,15 +3303,18 @@ int EnvInt(const char* name, int fallback) {
      id<MTLTexture> refls[2];
      bool refl_history = false;
      int reflections = 1;
@@ -914,7 +893,6 @@ index d941071..0a87d6c 100644
 +    id<MTLComputePipelineState> p_fogresolve; ///< BB_RT_FOG_LAMP_MODE 1
 +    id<MTLTexture> fogr;            ///< BB_RT_FOG_LAMP_MODE 1: this frame's haze before its history
 +    int fog_lamp_mode = 1;          ///< BB_RT_FOG_LAMP_MODE
-+    float fog_halo_r = 1.0f;        ///< BB_RT_FOG_HALO_R
      id<MTLBuffer> fog_buf;          ///< this frame's fog sets (the light composite's buffer 0)
      uint64_t fog_offset = 0, fog_bytes = 0;
      id<MTLTexture> fogs[2];
@@ -925,7 +903,7 @@ index d941071..0a87d6c 100644
      float lamp_max_r = 25.0f;
      int lamp_warm = 1;
      float lamp_r = 1.0f; ///< BB_RT_FOG_LAMP_R: the haze's sphere, this share of a light's game range
-@@ -2841,6 +3339,65 @@ int EnvInt(const char* name, int fallback) {
+@@ -2841,6 +3326,65 @@ int EnvInt(const char* name, int fallback) {
      float fill_rb = 3.25f; ///< BB_RT_FILL_RB: warm lights of 8 m and up with red under this x blue are fills
      int window_spots = 1; ///< BB_RT_WINDOW_SPOTS: cool spots up to BB_RT_WINDOW_SPOT_R are moonlight through windows
      float window_spot_r = 50.0f;
@@ -991,7 +969,7 @@ index d941071..0a87d6c 100644
      // BB_RT_MOTIVATED: only real sources light the scene (fills removed, the hunter's own a share).
      int motivated = 1;
      float player_light = 0.15f;
-@@ -2914,8 +3471,8 @@ int EnvInt(const char* name, int fallback) {
+@@ -2914,8 +3458,8 @@ int EnvInt(const char* name, int fallback) {
      float window_haze = 0.0f; ///< BB_RT_WINDOW_HAZE: the beams' air (1/m)
      float moon_haze = 0.0f, moon_haze_g = 0.5f, moon_haze_dist = 40.0f; ///< BB_RT_MOON_HAZE, _G, _DIST
      float moon_haze_open = 8.0f; ///< BB_RT_MOON_HAZE_OPEN (m)
@@ -1002,7 +980,7 @@ index d941071..0a87d6c 100644
      uint64_t stat_window_flagged = 0, stat_window_pixels = 0;
      std::unordered_map<uint64_t, WindowInfo> windows; ///< each window's inventory, by its draw's identity
      uint32_t window_next_id = 1;
-@@ -2951,7 +3508,7 @@ int EnvInt(const char* name, int fallback) {
+@@ -2951,7 +3495,7 @@ int EnvInt(const char* name, int fallback) {
      int shot_session = 0;
      bool fog_history = false;
      float fog_prev_view[12]{}, fog_prev_proj[4]{}, fog_prev_jitter[2]{}, fog_prev_size[2]{};
@@ -1011,7 +989,7 @@ index d941071..0a87d6c 100644
      float fog_shaft = 0.6f;
      id<MTLBuffer> fog_stats;      ///< per ring slot: the sum of the shares (1/1024) and the count
      float fog_mean = 1.0f;
-@@ -2992,6 +3549,7 @@ int EnvInt(const char* name, int fallback) {
+@@ -2992,6 +3536,7 @@ int EnvInt(const char* name, int fallback) {
      int evict_frames = 300;      ///< BB_RT_EVICT: entries unused this long are dropped
      int keep_frames = 600;       ///< BB_RT_KEEP: static entries out of view stay in the scene this long
      int keep_uses = 8;           ///< BB_RT_KEEP_USES: ... once drawn in this many frames (not a moving prop)
@@ -1019,7 +997,7 @@ index d941071..0a87d6c 100644
      uint64_t stat_kept = 0;      ///< instances kept out of view, since the stats line
      uint64_t stat_built = 0, stat_built_tris = 0, stat_dynamic = 0, stat_refreshed = 0,
               stat_instances = 0, stat_misses = 0, stat_skinned = 0, stat_repeated = 0,
-@@ -3011,12 +3569,61 @@ int EnvInt(const char* name, int fallback) {
+@@ -3011,12 +3556,61 @@ int EnvInt(const char* name, int fallback) {
      id<MTLCounterSampleBuffer> samples;
      double tick_ns = 1.0;
      // Statistics (printed every 300 frames).
@@ -1083,7 +1061,7 @@ index d941071..0a87d6c 100644
  };
  
  State& St() {
-@@ -3024,16 +3631,52 @@ int EnvInt(const char* name, int fallback) {
+@@ -3024,16 +3618,52 @@ int EnvInt(const char* name, int fallback) {
      return s;
  }
  
@@ -1138,7 +1116,7 @@ index d941071..0a87d6c 100644
                      error ? error.localizedDescription.UTF8String : "unknown");
      }
      return p;
-@@ -3075,7 +3718,7 @@ bool Ready(void* device_handle) {
+@@ -3075,7 +3705,7 @@ bool Ready(void* device_handle) {
      @autoreleasepool {
          s.device = (__bridge id<MTLDevice>)device_handle;
          if (!s.device || !s.device.supportsRaytracing) {
@@ -1147,7 +1125,7 @@ index d941071..0a87d6c 100644
              return false;
          }
          NSError* error = nil;
-@@ -3084,7 +3727,7 @@ bool Ready(void* device_handle) {
+@@ -3084,7 +3714,7 @@ bool Ready(void* device_handle) {
          options.mathMode = MTLMathModeSafe;
          id<MTLLibrary> lib = [s.device newLibraryWithSource:@(kSource) options:options error:&error];
          if (!lib) {
@@ -1156,7 +1134,7 @@ index d941071..0a87d6c 100644
                          error ? error.localizedDescription.UTF8String : "unknown");
              return false;
          }
-@@ -3094,9 +3737,22 @@ bool Ready(void* device_handle) {
+@@ -3094,9 +3724,22 @@ bool Ready(void* device_handle) {
          s.p_gi = Pipeline(lib, @"rt_gi");
          s.p_apply = Pipeline(lib, @"rt_apply");
          s.p_check = Pipeline(lib, @"rt_check");
@@ -1180,7 +1158,7 @@ index d941071..0a87d6c 100644
          s.p_sdebug = Pipeline(lib, @"rt_sdebug");
          s.p_ldebug = Pipeline(lib, @"rt_ldebug");
          s.p_skymean = Pipeline(lib, @"rt_skymean");
-@@ -3104,12 +3760,16 @@ bool Ready(void* device_handle) {
+@@ -3104,12 +3747,16 @@ bool Ready(void* device_handle) {
          s.p_reflect = Pipeline(lib, @"rt_reflect");
          s.p_storescene = Pipeline(lib, @"rt_storescene");
          s.p_fogshafts = Pipeline(lib, @"rt_fogshafts");
@@ -1197,7 +1175,7 @@ index d941071..0a87d6c 100644
          s.probe_buf = [s.device newBufferWithLength:8192 options:MTLResourceStorageModeShared];
          std::memset(s.probe_buf.contents, 0, 8192);
          s.f_lcomp_vs = [lib newFunctionWithName:@"rt_lcomp_vs"];
-@@ -3118,7 +3778,7 @@ bool Ready(void* device_handle) {
+@@ -3118,7 +3765,7 @@ bool Ready(void* device_handle) {
              !s.p_shadow || !s.p_sdebug || !s.p_ldebug || !s.p_skymean || !s.p_uvgather || !s.p_reflect ||
              !s.p_storescene || !s.p_fogshafts || !s.p_fogapply || !s.p_lummeter || !s.p_dnprep || !s.f_lcomp_vs ||
              !s.f_lcomp_fs) {
@@ -1206,7 +1184,7 @@ index d941071..0a87d6c 100644
              return false;
          }
          // BB_RT_LOOK (1): the motivated-light look (bloodborne-pc-path-tracing's): the flat ambient
-@@ -3143,17 +3803,36 @@ bool Ready(void* device_handle) {
+@@ -3143,17 +3790,36 @@ bool Ready(void* device_handle) {
          s.debug_gain = EnvFloat("BB_RT_DEBUG_GAIN", 0.15f);
          s.blas_cache = EnvInt("BB_RT_BLAS_CACHE", 1);
          s.dyn_rebuild = std::max(1, EnvInt("BB_RT_DYN_REBUILD", 30));
@@ -1243,7 +1221,7 @@ index d941071..0a87d6c 100644
          s.evict_frames = std::max(s.evict_frames, s.keep_frames + 60);
          // The stored clip y runs against the depth's ndc y (rows down): the alignment check
          // (BB_RT_DEBUG=5) agreed on 94.6 % of the pixels flipped, 17.6 % as stored.
-@@ -3184,6 +3863,10 @@ bool Ready(void* device_handle) {
+@@ -3184,6 +3850,10 @@ bool Ready(void* device_handle) {
          s.shadow_rays = std::clamp(EnvInt("BB_RT_SHADOW_RAYS", 32), 1, 32);
          s.shadow_split = EnvInt("BB_RT_SHADOW_SPLIT", 0);
          s.shadow_history = std::clamp(EnvInt("BB_RT_SHADOW_HISTORY", 8), 1, 64);
@@ -1254,7 +1232,7 @@ index d941071..0a87d6c 100644
          s.light_size_k = std::max(0.0f, EnvFloat("BB_RT_LIGHT_SIZE", 0.02f));
          s.light_size_min = std::max(0.0f, EnvFloat("BB_RT_LIGHT_SIZE_MIN", 0.03f));
          s.light_size_max = std::max(s.light_size_min, EnvFloat("BB_RT_LIGHT_SIZE_MAX", 0.4f));
-@@ -3193,11 +3876,20 @@ bool Ready(void* device_handle) {
+@@ -3193,11 +3863,19 @@ bool Ready(void* device_handle) {
          s.gi_scale = std::clamp(EnvInt("BB_RT_GI_SCALE", 2), 1, 4);
          s.reflections = EnvInt("BB_RT_REFLECT", look ? 1 : 0);
          s.fog_shafts = EnvInt("BB_RT_FOG", look ? 1 : 0);
@@ -1273,11 +1251,10 @@ index d941071..0a87d6c 100644
 +        // same with interleaved gradient noise and the history clipped to this frame's neighbourhood;
 +        // 2: a halo, the same falloff without shadow rays at fixed samples (no noise, no history).
 +        s.fog_lamp_mode = std::clamp(EnvInt("BB_RT_FOG_LAMP_MODE", 1), 0, 2);
-+        s.fog_halo_r = std::clamp(EnvFloat("BB_RT_FOG_HALO_R", 1.0f), 0.05f, 10.0f);
          s.lamp_max_r = std::max(0.5f, EnvFloat("BB_RT_FOG_LAMP_MAX_R", 25.0f));
          s.lamp_warm = EnvInt("BB_RT_FOG_LAMP_WARM", 1);
          s.lamp_r = std::clamp(EnvFloat("BB_RT_FOG_LAMP_R", 1.0f), 0.1f, 3.0f);
-@@ -3212,6 +3904,43 @@ bool Ready(void* device_handle) {
+@@ -3212,6 +3890,43 @@ bool Ready(void* device_handle) {
          s.window_spot_r = std::max(1.0f, EnvFloat("BB_RT_WINDOW_SPOT_R", 50.0f));
          s.flame_rb = std::max(1.0f, EnvFloat("BB_RT_FLAME_RB", 4.0f));
          s.motivated = EnvInt("BB_RT_MOTIVATED", look ? 1 : 0);
@@ -1321,7 +1298,7 @@ index d941071..0a87d6c 100644
          s.player_light = std::clamp(EnvFloat("BB_RT_PLAYER_LIGHT", 0.15f), 0.0f, 1.0f);
          s.direct = EnvInt("BB_RT_DIRECT", look ? 1 : 0);
          s.compare = EnvInt("BB_RT_COMPARE", 0);
-@@ -3277,14 +4006,14 @@ bool Ready(void* device_handle) {
+@@ -3277,14 +3992,14 @@ bool Ready(void* device_handle) {
          s.moon_haze_g = std::clamp(EnvFloat("BB_RT_MOON_HAZE_G", 0.5f), -0.9f, 0.9f);
          s.moon_haze_dist = std::clamp(EnvFloat("BB_RT_MOON_HAZE_DIST", 40.0f), 1.0f, 200.0f);
          s.moon_haze_open = std::clamp(EnvFloat("BB_RT_MOON_HAZE_OPEN", 8.0f), 0.5f, 300.0f);
@@ -1339,7 +1316,7 @@ index d941071..0a87d6c 100644
                      s.direct ? "ours" : "the game's", s.dl_src, s.dl_core, s.dl_range, s.dl_gain, s.dl_spec,
                      s.dl_wrap, s.dl_size);
          if (const char* pp = std::getenv("BB_RT_PROBE_PX"); pp && std::sscanf(pp, "%d,%d", &s.probe_x, &s.probe_y) != 2) {
-@@ -3299,7 +4028,9 @@ bool Ready(void* device_handle) {
+@@ -3299,7 +4014,9 @@ bool Ready(void* device_handle) {
          s.ae_hold = std::clamp(EnvFloat("BB_RT_AE_HOLD", 0.25f), 0.0f, 2.0f);
          s.refl_split = EnvInt("BB_RT_REFLECT_SPLIT", 0);
          s.fog_shaft = std::clamp(EnvFloat("BB_RT_FOG_SHAFT", 0.6f), 0.0f, 1.0f);
@@ -1350,7 +1327,7 @@ index d941071..0a87d6c 100644
          s.refl_strength = std::clamp(EnvFloat("BB_RT_REFLECT_STRENGTH", 1.0f), 0.0f, 1.0f);
          s.ambient_spec = std::max(0.0f, EnvFloat("BB_RT_AMBIENT_SPEC", drama ? 0.5f : 1.0f));
          s.moon = EnvInt("BB_RT_MOON", 1);
-@@ -3309,7 +4040,7 @@ bool Ready(void* device_handle) {
+@@ -3309,7 +4026,7 @@ bool Ready(void* device_handle) {
          s.shadow_bias = EnvFloat("BB_RT_SHADOW_BIAS", 0.03f);
          s.light_clear = EnvFloat("BB_RT_LIGHT_CLEAR", 0.5f);
          s.shadow_strength = std::clamp(EnvFloat("BB_RT_SHADOW_STRENGTH", 1.0f), 0.0f, 1.0f);
@@ -1359,7 +1336,7 @@ index d941071..0a87d6c 100644
                      "history %.0f, sky %.2f), light shadows %s (%d rays, 1/%d resolution, bias %.3f, "
                      "clear %.2f, strength %.2f), moon %s, ambient %.2f (reflections %.2f), GPU timing "
                      "%s, y %s\n",
-@@ -3352,7 +4083,7 @@ static void ApplyShotSettings(State& s, int index) {
+@@ -3352,7 +4069,7 @@ static void ApplyShotSettings(State& s, int index) {
          }
          all = all.substr(semi + 1);
      }
@@ -1368,7 +1345,7 @@ index d941071..0a87d6c 100644
      size_t at = 0;
      while (at < group.size()) {
          size_t comma = group.find(',', at);
-@@ -3423,13 +4154,48 @@ static void ApplyShotSettings(State& s, int index) {
+@@ -3423,13 +4140,48 @@ static void ApplyShotSettings(State& s, int index) {
          else if (k == "FOG") s.fog_shafts = int(v);
          else if (k == "GI") s.gi_on = int(v);
          else if (k == "REFLECT") s.reflections = int(v);
@@ -1418,7 +1395,7 @@ index d941071..0a87d6c 100644
      if (s.ok && !s.shots_started) {
          s.shots_started = true;
          ApplyShotSettings(s, 0);
-@@ -3469,11 +4235,135 @@ void SetAlbedo(void* texture, bool logical_srgb) {
+@@ -3469,11 +4221,135 @@ void SetAlbedo(void* texture, bool logical_srgb) {
  }
  
  namespace {
@@ -1554,7 +1531,7 @@ index d941071..0a87d6c 100644
          id<MTLCommandBuffer> cmd = (__bridge id<MTLCommandBuffer>)f.command_buffer;
          id<MTLBuffer> positions = (__bridge id<MTLBuffer>)f.positions;
          if (!cmd || !positions) {
-@@ -3504,6 +4394,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+@@ -3504,6 +4380,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
          }
          const uint64_t view_needed = (uint64_t(Pad) + f.positions_count) * 16;
          if (!s.view || s.view_bytes < view_needed) {
@@ -1562,7 +1539,7 @@ index d941071..0a87d6c 100644
              s.view = [s.device newBufferWithLength:view_needed options:MTLResourceStorageModePrivate];
              s.view_bytes = view_needed;
              s.view.label = @"bbnr rt view positions";
-@@ -3543,6 +4434,22 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+@@ -3543,6 +4420,22 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
          const uint32_t ring = s.frame % Ring;
          uint64_t triangles = 0, skipped = 0, built_tris = 0, built_count = 0, dynamic_count = 0,
                   refreshed = 0, misses = 0;
@@ -1585,7 +1562,7 @@ index d941071..0a87d6c 100644
          struct Build {
              id<MTLAccelerationStructure> target;
              MTLPrimitiveAccelerationStructureDescriptor* desc;
-@@ -3560,6 +4467,8 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+@@ -3560,6 +4453,8 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
              uint32_t channel = 3;
              uint64_t ps = 0; ///< the draw's pixel shader
              uint64_t key = 0; ///< the draw's identity across frames
@@ -1594,7 +1571,7 @@ index d941071..0a87d6c 100644
          };
          struct Gather {
              id<MTLBuffer> index;
-@@ -3578,6 +4487,20 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+@@ -3578,6 +4473,20 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
          std::unordered_map<uint64_t, uint32_t> occurrences;
          for (const Draw& d : s.draws) ++occurrences[d.key];
          int64_t refresh_budget = s.refresh_tris;
@@ -1615,7 +1592,7 @@ index d941071..0a87d6c 100644
          const auto new_blas = [&](uint64_t bytes) -> id<MTLAccelerationStructure> {
              id<MTLAccelerationStructure> a = [s.device newAccelerationStructureWithSize:bytes];
              if (a) s.cache_bytes += bytes;
-@@ -3589,6 +4512,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+@@ -3589,6 +4498,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
              s.retired.emplace_back(s.frame, a);
          };
          for (const Draw& d : s.draws) {
@@ -1623,7 +1600,7 @@ index d941071..0a87d6c 100644
              id<MTLBuffer> index = (__bridge id<MTLBuffer>)d.index_buffer;
              if (!index || d.index_count < 3 || (d.index_size != 2 && d.index_size != 4) ||
                  d.index_offset % d.index_size != 0 ||
-@@ -3620,11 +4544,18 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+@@ -3620,11 +4530,18 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
                      [MTLPrimitiveAccelerationStructureDescriptor descriptor];
                  desc.geometryDescriptors = @[ g ];
                  triangles += tris;
@@ -1643,7 +1620,7 @@ index d941071..0a87d6c 100644
                  // Alpha tested with its texture and UVs: the entry keeps the UVs of its triangles
                  // (gathered once from a frame's stored UVs) and the rays test the texel.
                  // Its surface (alpha test, GI's colour and normal at hits): the UVs of each triangle
-@@ -3670,50 +4601,167 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+@@ -3670,50 +4587,167 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
                                   MTLAccelerationStructureUsageRefit;
                      const MTLAccelerationStructureSizes sz =
                          [s.device accelerationStructureSizesWithDescriptor:desc];
@@ -1827,7 +1804,7 @@ index d941071..0a87d6c 100644
                  if (!e.blas || e.triangles != tris || stale) {
                      const MTLAccelerationStructureSizes sz =
                          [s.device accelerationStructureSizesWithDescriptor:desc];
-@@ -3737,12 +4785,15 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+@@ -3737,12 +4771,15 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
                      scratch_used = align(scratch_used + sz.buildScratchBufferSize);
                      built_tris += tris;
                      ++built_count;
@@ -1843,7 +1820,7 @@ index d941071..0a87d6c 100644
                      insts.push_back(in);
                  } else {
                      // view_now * inv_view_built: the built frame's view space to this frame's.
-@@ -3751,6 +4802,8 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+@@ -3751,6 +4788,8 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
                      in.key = d.key;
                      set_alpha(in, e);
                      remember(e, in);
@@ -1852,7 +1829,7 @@ index d941071..0a87d6c 100644
                      const float* v = f.view;
                      const float* w = e.inv_view;
                      for (int r = 0; r < 3; ++r) {
-@@ -3764,11 +4817,18 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+@@ -3764,11 +4803,18 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
                  }
              }
          }
@@ -1872,7 +1849,7 @@ index d941071..0a87d6c 100644
                      continue;
                  }
                  Inst in{e.blas, {}};
-@@ -3782,6 +4842,8 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+@@ -3782,6 +4828,8 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
                      in.channel = e.inst_channel;
                  }
                  if (in.tex && !in.uvs) in.tex = nil;
@@ -1881,7 +1858,7 @@ index d941071..0a87d6c 100644
                  const float* v = f.view;
                  const float* w = e.inv_view;
                  for (int r = 0; r < 3; ++r) {
-@@ -3803,7 +4865,8 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+@@ -3803,7 +4851,8 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
          // flight can use them.
          if (s.frame % 60 == 0) {
              for (auto it = s.cache.begin(); it != s.cache.end();) {
@@ -1891,7 +1868,7 @@ index d941071..0a87d6c 100644
                      if (it->second.uvs) s.retired_uvs.emplace_back(s.frame, it->second.uvs);
                      retire(it->second.blas);
                      for (auto& a : it->second.dyn) retire(a);
-@@ -3812,9 +4875,30 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+@@ -3812,9 +4861,30 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
                      ++it;
                  }
              }
@@ -1924,7 +1901,7 @@ index d941071..0a87d6c 100644
          {
              // Diagnostics: keys new or gone since the last frame.
              std::unordered_map<uint64_t, int> last;
-@@ -3844,6 +4928,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+@@ -3844,6 +4914,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
          const uint64_t inst_bytes = insts.size() * sizeof(MTLAccelerationStructureInstanceDescriptor);
          if (!s.instances[ring] || s.instance_bytes[ring] < inst_bytes) {
              const uint64_t bytes = inst_bytes * 2;
@@ -1932,7 +1909,7 @@ index d941071..0a87d6c 100644
              s.instances[ring] = [s.device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
              s.instance_bytes[ring] = bytes;
          }
-@@ -3874,6 +4959,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+@@ -3874,6 +4945,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
          {
              const uint64_t rec_bytes = std::max<uint64_t>(insts.size(), 1) * sizeof(InstRec);
              if (!s.inst_recs[ring] || s.inst_rec_bytes[ring] < rec_bytes) {
@@ -1940,7 +1917,7 @@ index d941071..0a87d6c 100644
                  s.inst_recs[ring] = [s.device newBufferWithLength:rec_bytes * 2 options:MTLResourceStorageModeShared];
                  s.inst_rec_bytes[ring] = s.inst_recs[ring] ? rec_bytes * 2 : 0;
              }
-@@ -3931,6 +5017,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+@@ -3931,6 +5003,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
              s.stat_alpha_textures += table.size();
              const uint64_t table_bytes = std::max<size_t>(table.size(), 1) * sizeof(MTLResourceID);
              if (!s.tex_table[ring] || s.tex_table_bytes[ring] < table_bytes) {
@@ -1948,7 +1925,7 @@ index d941071..0a87d6c 100644
                  s.tex_table[ring] = [s.device newBufferWithLength:table_bytes * 2 options:MTLResourceStorageModeShared];
                  s.tex_table_bytes[ring] = s.tex_table[ring] ? table_bytes * 2 : 0;
              }
-@@ -3958,6 +5045,33 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+@@ -3958,6 +5031,33 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
              [enc endEncoding];
              s.stat_uv_gathers += gathers.size();
          }
@@ -1982,7 +1959,7 @@ index d941071..0a87d6c 100644
          MTLInstanceAccelerationStructureDescriptor* tdesc =
              [MTLInstanceAccelerationStructureDescriptor descriptor];
          tdesc.instanceCount = insts.size();
-@@ -3968,6 +5082,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+@@ -3968,6 +5068,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
          const MTLAccelerationStructureSizes tsz = [s.device accelerationStructureSizesWithDescriptor:tdesc];
          if (!s.tlas[ring] || s.tlas_bytes[ring] < tsz.accelerationStructureSize) {
              const uint64_t bytes = tsz.accelerationStructureSize * 2;
@@ -1990,7 +1967,7 @@ index d941071..0a87d6c 100644
              s.tlas[ring] = [s.device newAccelerationStructureWithSize:bytes];
              s.tlas_bytes[ring] = bytes;
          }
-@@ -3975,6 +5090,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+@@ -3975,6 +5076,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
          const uint64_t scratch_total = align(scratch_used + tsz.buildScratchBufferSize);
          if (!s.scratch[ring] || s.scratch_bytes[ring] < scratch_total) {
              const uint64_t bytes = scratch_total + scratch_total / 2;
@@ -1998,7 +1975,7 @@ index d941071..0a87d6c 100644
              s.scratch[ring] = [s.device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
              s.scratch_bytes[ring] = bytes;
          }
-@@ -4032,6 +5148,10 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+@@ -4032,6 +5134,10 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
          s.stat_dynamic += dynamic_count;
          s.stat_refreshed += refreshed;
          s.stat_misses += misses;
@@ -2009,7 +1986,7 @@ index d941071..0a87d6c 100644
          s.stat_cpu_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
                                                                       cpu_start).count();
          if (timing) {
-@@ -4046,7 +5166,9 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+@@ -4046,7 +5152,9 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
                  for (int i = 0; i < 3; ++i) {
                      const uint64_t a = t[i * 2].timestamp, b = t[i * 2 + 1].timestamp;
                      if (a != MTLCounterErrorValue && b != MTLCounterErrorValue && b >= a) {
@@ -2020,7 +1997,7 @@ index d941071..0a87d6c 100644
                      }
                  }
              }];
-@@ -4057,6 +5179,21 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+@@ -4057,6 +5165,21 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
          s.scene_inst_blas.clear();
          s.scene_inst_ps.clear();
          s.scene_inst_key.clear();
@@ -2042,7 +2019,7 @@ index d941071..0a87d6c 100644
          for (const Inst& in : insts) {
              s.scene_inst_ps.push_back(in.ps);
              s.scene_inst_key.push_back(in.key);
-@@ -4082,6 +5219,8 @@ bool Encode(const Frame& f, std::string& error) {
+@@ -4082,6 +5205,8 @@ bool Encode(const Frame& f, std::string& error) {
          s.history_valid = false;
          s.ratio_history = false;
          s.refl_history = false;
@@ -2051,7 +2028,7 @@ index d941071..0a87d6c 100644
          s.prev_scene_valid = false;
          s.fog_history = false;
          s.ae_valid = false;
-@@ -4114,6 +5253,7 @@ bool Encode(const Frame& f, std::string& error) {
+@@ -4114,6 +5239,7 @@ bool Encode(const Frame& f, std::string& error) {
          const uint32_t slot = s.frame % SampleFrames;
          const uint32_t base = slot * SamplesPerFrame;
          const bool timing = s.timing;
@@ -2059,7 +2036,7 @@ index d941071..0a87d6c 100644
          const auto compute = [&](uint32_t pass) -> id<MTLComputeCommandEncoder> {
              if (!timing) return [cmd computeCommandEncoder];
              MTLComputePassDescriptor* pd = [MTLComputePassDescriptor computePassDescriptor];
-@@ -4154,13 +5294,18 @@ bool Encode(const Frame& f, std::string& error) {
+@@ -4154,13 +5280,18 @@ bool Encode(const Frame& f, std::string& error) {
              const uint64_t bytes = (2 + MaxVoters) * 4;
              const uint64_t acc_bytes = uint64_t(MaxVoters) * 12 * 4, glow_bytes = uint64_t(MaxVoters) * 4;
              if (!s.portal_votes[ring]) {
@@ -2078,7 +2055,7 @@ index d941071..0a87d6c 100644
                  s.window_pts[ring] = [s.device newBufferWithLength:4096 * 16 options:MTLResourceStorageModeShared];
                  if (s.window_pts_count[ring]) std::memset(s.window_pts_count[ring].contents, 0, 16);
                  s.portal_pending[ring] = false;
-@@ -4408,15 +5553,34 @@ bool Encode(const Frame& f, std::string& error) {
+@@ -4408,15 +5539,33 @@ bool Encode(const Frame& f, std::string& error) {
              const bool fog_now = s.fog_shafts && (s.debug_mode == 0 || s.debug_mode == 10 || s.debug_mode == 11) && s.fog_buf && s.fog_bytes >= 96 &&
                                   s.sets_buf && s.sets_bytes >= 288 && s.set_ids &&
                                   s.set_ids.width == f.width && s.set_ids.height == f.height;
@@ -2112,11 +2089,10 @@ index d941071..0a87d6c 100644
                  FogParams FP{};
 +                const uint32_t lamp_mode = s.fog_lamp_mode == 1 && !s.p_fogresolve ? 0u : uint32_t(s.fog_lamp_mode);
 +                FP.lamp_mode = lamp_mode;
-+                FP.halo_r = s.fog_halo_r;
                  std::copy(f.inv_view, f.inv_view + 12, FP.inv_view);
                  std::copy(f.view, f.view + 12, FP.view);
                  std::copy(s.fog_prev_view, s.fog_prev_view + 12, FP.prev_view);
-@@ -4433,6 +5597,7 @@ bool Encode(const Frame& f, std::string& error) {
+@@ -4433,6 +5582,7 @@ bool Encode(const Frame& f, std::string& error) {
                  FP.frame = s.frame;
                  FP.history_valid = s.fog_history && f.camera_valid && !f.reset ? 1u : 0u;
                  if (!s.fog_stats) {
@@ -2124,7 +2100,7 @@ index d941071..0a87d6c 100644
                      s.fog_stats = [s.device newBufferWithLength:16 * Ring options:MTLResourceStorageModeShared];
                      std::memset(s.fog_stats.contents, 0, 16 * Ring);
                  }
-@@ -4446,7 +5611,7 @@ bool Encode(const Frame& f, std::string& error) {
+@@ -4446,7 +5596,7 @@ bool Encode(const Frame& f, std::string& error) {
                      static const bool fog_log = std::getenv("BB_RT_FOG_LOG") != nullptr;
                      if (fog_log && s.frame % 60 == 0) {
                          const uint32_t samples = ((fw + 15) / 16) * ((fh + 15) / 16);
@@ -2133,7 +2109,7 @@ index d941071..0a87d6c 100644
                                      double(st[2]) / 1000.0 / std::max(1u, samples), double(st[3]) / 1000.0 / std::max(1u, samples));
                      }
                      st[0] = st[1] = st[2] = st[3] = 0;
-@@ -4497,7 +5662,7 @@ bool Encode(const Frame& f, std::string& error) {
+@@ -4497,7 +5647,7 @@ bool Encode(const Frame& f, std::string& error) {
                  [enc setBuffer:wins_now ? s.window_lights[s.window_lights_slot] : s.fog_stats offset:0 atIndex:9];
                  [enc setTexture:fog_extra ? s.gbuf_extra : s.set_ids atIndex:6];
                  [enc setTexture:s.moonlit_tex ? s.moonlit_tex : s.set_ids atIndex:7];
@@ -2142,7 +2118,7 @@ index d941071..0a87d6c 100644
                  [enc setTexture:s.fogl[(s.frame + 1) & 1] atIndex:5];
                  [enc useResource:s.fog_buf usage:MTLResourceUsageRead];
                  [enc useResource:s.sets_buf usage:MTLResourceUsageRead];
-@@ -4505,6 +5670,20 @@ bool Encode(const Frame& f, std::string& error) {
+@@ -4505,6 +5655,20 @@ bool Encode(const Frame& f, std::string& error) {
                      [enc useResource:r usage:MTLResourceUsageRead];
                  }
                  [enc dispatchThreads:MTLSizeMake(fw, fh, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
@@ -2163,7 +2139,7 @@ index d941071..0a87d6c 100644
                  [enc memoryBarrierWithScope:MTLBarrierScopeTextures];
                  [enc setComputePipelineState:s.p_fogapply];
                  [enc setTexture:scene atIndex:0];
-@@ -4522,10 +5701,15 @@ bool Encode(const Frame& f, std::string& error) {
+@@ -4522,10 +5686,15 @@ bool Encode(const Frame& f, std::string& error) {
                  s.fog_history = true;
                  ++s.stat_fog_frames;
              }
@@ -2179,7 +2155,7 @@ index d941071..0a87d6c 100644
                      s.lum_stats = [s.device newBufferWithLength:16 * Ring options:MTLResourceStorageModeShared];
                      std::memset(s.lum_stats.contents, 0, 16 * Ring);
                  }
-@@ -4555,7 +5739,7 @@ bool Encode(const Frame& f, std::string& error) {
+@@ -4555,7 +5724,7 @@ bool Encode(const Frame& f, std::string& error) {
                      s.ae_now.store(s.ae_factor, std::memory_order_relaxed);
                      static const bool ae_log = std::getenv("BB_RT_AE_LOG") != nullptr;
                      if (ae_log && s.frame % 15 == 0) {
@@ -2188,7 +2164,7 @@ index d941071..0a87d6c 100644
                                      s.ae_log_avg, target, s.ae_factor);
                      }
                      s.stat_ae_log += s.ae_log_avg;
-@@ -4598,6 +5782,7 @@ bool Encode(const Frame& f, std::string& error) {
+@@ -4598,6 +5767,7 @@ bool Encode(const Frame& f, std::string& error) {
                                                       mipmapped:NO];
                          td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
                          td.storageMode = MTLStorageModePrivate;
@@ -2196,7 +2172,7 @@ index d941071..0a87d6c 100644
                          s.dn_tex[i] = [s.device newTextureWithDescriptor:td];
                      }
                  }
-@@ -4656,28 +5841,41 @@ bool Encode(const Frame& f, std::string& error) {
+@@ -4656,28 +5826,41 @@ bool Encode(const Frame& f, std::string& error) {
          if (timing) {
              id<MTLCounterSampleBuffer> samples = s.samples;
              const double tick = s.tick_ns;
@@ -2246,7 +2222,7 @@ index d941071..0a87d6c 100644
                          (unsigned long long)s.stat_frames, (unsigned long long)s.stat_empty,
                          double(s.stat_tris) / n, double(s.stat_geoms) / n, double(s.stat_kept) / n,
                          double(s.stat_skipped) / n,
-@@ -4688,30 +5886,63 @@ bool Encode(const Frame& f, std::string& error) {
+@@ -4688,30 +5871,63 @@ bool Encode(const Frame& f, std::string& error) {
                          double(s.stat_refreshed) / n, s.cache.size(),
                          double(s.cache_bytes) / 1048576.0, double(s.stat_new) / n,
                          double(s.stat_gone) / n, s.stat_cpu_ms / n, s.gpu_ms[0] / g, s.gpu_ms[1] / g,
@@ -2316,7 +2292,7 @@ index d941071..0a87d6c 100644
                              (unsigned long long)s.stat_window_flagged, (unsigned long long)s.stat_window_pixels, s.windows.size());
                  s.stat_window_flagged = s.stat_window_pixels = 0;
              }
-@@ -4760,33 +5991,33 @@ bool Encode(const Frame& f, std::string& error) {
+@@ -4760,33 +5976,33 @@ bool Encode(const Frame& f, std::string& error) {
                              near = &sp;
                          }
                      }
@@ -2357,7 +2333,7 @@ index d941071..0a87d6c 100644
                              (unsigned long long)s.stat_normal_frames, s.normal_ptrs.size());
                  s.stat_normal_frames = 0;
                  s.normal_ptrs.clear();
-@@ -4794,46 +6025,46 @@ bool Encode(const Frame& f, std::string& error) {
+@@ -4794,46 +6010,46 @@ bool Encode(const Frame& f, std::string& error) {
  
              if (s.ncount && static_cast<const uint32_t*>(s.ncount.contents)[16] > 0) {
                  uint32_t* c = static_cast<uint32_t*>(s.ncount.contents);
@@ -2416,7 +2392,7 @@ index d941071..0a87d6c 100644
                              "(reference %.3f, power %.2f, %.2f..%.2f)\n",
                              s.stat_ae_log / af, std::exp2(s.stat_ae_log / af), s.stat_ae_factor / af,
                              s.ae_ref, s.ae_power, s.ae_min, s.ae_max);
-@@ -4842,20 +6073,23 @@ bool Encode(const Frame& f, std::string& error) {
+@@ -4842,20 +6058,23 @@ bool Encode(const Frame& f, std::string& error) {
              }
              s.stat_moon_frames = s.stat_alpha_instances = s.stat_alpha_textures = s.stat_uv_gathers = 0;
              s.stat_surfaces = 0;
@@ -2444,7 +2420,7 @@ index d941071..0a87d6c 100644
                              "each, %.1f %% of rays blocked, %.2f %% of pixels below 0.9 lit, %.2f %% "
                              "below 0.5\n",
                              double(s.shadow_sum[0]) / lf, double(s.shadow_sum[5]) / px,
-@@ -4864,16 +6098,19 @@ bool Encode(const Frame& f, std::string& error) {
+@@ -4864,16 +6083,19 @@ bool Encode(const Frame& f, std::string& error) {
                              100.0 * s.shadow_sum[4] / px, 100.0 * s.shadow_sum[3] / px);
                  for (auto& v : s.shadow_sum) v = 0;
              }
@@ -2467,7 +2443,7 @@ index d941071..0a87d6c 100644
                              "with the traced depth, %.2f %% hit elsewhere, %.2f %% missed; %llu sky "
                              "pixels hit\n",
                              all ? 100.0 * s.check_sum[0] / all : 0.0,
-@@ -4884,8 +6121,8 @@ bool Encode(const Frame& f, std::string& error) {
+@@ -4884,8 +6106,8 @@ bool Encode(const Frame& f, std::string& error) {
              }
              s.stat_frames = s.stat_tris = s.stat_geoms = s.stat_skipped = s.stat_empty = 0;
              s.stat_cpu_ms = 0;
@@ -2478,7 +2454,7 @@ index d941071..0a87d6c 100644
          }
          NextFrame(s);
          return true;
-@@ -5030,7 +6267,7 @@ bool InverseAffine(const Affine& t, double inv[4][4]) {
+@@ -5030,7 +6252,7 @@ bool InverseAffine(const Affine& t, double inv[4][4]) {
      NSError* error = nil;
      id<MTLRenderPipelineState> p = [s.device newRenderPipelineStateWithDescriptor:d error:&error];
      if (!p) {
@@ -2487,7 +2463,7 @@ index d941071..0a87d6c 100644
                      (unsigned long)f0, (unsigned long)f1,
                      error ? error.localizedDescription.UTF8String : "unknown");
      }
-@@ -5140,7 +6377,7 @@ void AddLights(const LightShader* shader, const void* const* data, const uint64_
+@@ -5140,7 +6362,7 @@ void AddLights(const LightShader* shader, const void* const* data, const uint64_
                  const float* g = floats(r.buffer, r.base + 11);
                  if ((d < 30.0f || l.col[2] > l.col[0]) && g) {
                      ++printed;
@@ -2496,7 +2472,7 @@ index d941071..0a87d6c 100644
                                  (unsigned long long)shader->hash, i, d, l.value, l.col[0], l.col[1], l.col[2],
                                  g[r.base + 7], g[r.base + 8], g[r.base + 9], g[r.base + 10]);
                  }
-@@ -5150,6 +6387,12 @@ void AddLights(const LightShader* shader, const void* const* data, const uint64_
+@@ -5150,6 +6372,12 @@ void AddLights(const LightShader* shader, const void* const* data, const uint64_
      }
  }
  
@@ -2509,7 +2485,7 @@ index d941071..0a87d6c 100644
  bool BeginLights(void* command_buffer, void* diffuse, void* specular, std::string& error) {
      State& s = St();
      std::scoped_lock lock{s.mutex};
-@@ -5163,20 +6406,10 @@ bool BeginLights(void* command_buffer, void* diffuse, void* specular, std::strin
+@@ -5163,20 +6391,10 @@ bool BeginLights(void* command_buffer, void* diffuse, void* specular, std::strin
          }
          for (int i = 0; i < 2; ++i) {
              id<MTLTexture> t = targets[i];
@@ -2534,7 +2510,7 @@ index d941071..0a87d6c 100644
              }
          }
          id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
-@@ -5264,7 +6497,7 @@ void SetLightNormal(void* texture) {
+@@ -5264,7 +6482,7 @@ void SetLightNormal(void* texture) {
          if (log && s.frame >= 900 && printed < 400 && !(s.frame == last && s.normal_frame == s.frame)) {
              ++printed;
              last = s.frame;
@@ -2543,7 +2519,7 @@ index d941071..0a87d6c 100644
                          s.frame, texture, (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.pixelFormat,
                          (__bridge void*)s.gbuf[1], (__bridge void*)s.set_ids, (__bridge void*)s.gbuf_target0,
                          (__bridge void*)s.gbuf_extra);
-@@ -5304,18 +6537,8 @@ bool BeginLocalLights(void* command_buffer, std::string& error) {
+@@ -5304,18 +6522,8 @@ bool BeginLocalLights(void* command_buffer, std::string& error) {
          }
          for (int i = 0; i < 2; ++i) {
              id<MTLTexture> t = targets[i];
@@ -2564,7 +2540,7 @@ index d941071..0a87d6c 100644
          }
          id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
          blit.label = @"bbnr rt lights after the moon";
-@@ -5372,7 +6595,7 @@ int LightKind(State& s, const Frame& f, const GpuLight& l, const GameLight& g) {
+@@ -5372,7 +6580,7 @@ int LightKind(State& s, const Frame& f, const GpuLight& l, const GameLight& g) {
              }
              if (dcam > 0.16f && dl > 0.09f && diff < 0.12f) {
                  s.player_lights[sig] = true;
@@ -2573,7 +2549,7 @@ index d941071..0a87d6c 100644
              }
              it->second = {{w[0], w[1], w[2]}, {cam[0], cam[1], cam[2]}, now};
              if (s.player_lights.count(sig)) {
-@@ -5588,6 +6811,236 @@ static void WindowPanes(const State& s, State::WindowInfo& w) {
+@@ -5588,6 +6796,236 @@ static void WindowPanes(const State& s, State::WindowInfo& w) {
      }
  }
  
@@ -2810,7 +2786,7 @@ index d941071..0a87d6c 100644
  bool EndLights(const Frame& f, std::string& error) {
      State& s = St();
      std::scoped_lock lock{s.mutex};
-@@ -5598,7 +7051,7 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -5598,7 +7036,7 @@ bool EndLights(const Frame& f, std::string& error) {
          static int printed = 0;
          if (log && s.frame > 400 && printed < 60) {
              ++printed;
@@ -2819,7 +2795,7 @@ index d941071..0a87d6c 100644
                          s.frame, s.seg_lights.size(), s.sets_buf ? 1 : 0, (unsigned long long)s.sets_bytes,
                          s.seg_local_split ? 1 : 0, s.seg_cam_valid ? 1 : 0, (__bridge void*)s.seg_diffuse,
                          (__bridge void*)s.seg_specular);
-@@ -5647,10 +7100,10 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -5647,10 +7085,10 @@ bool EndLights(const Frame& f, std::string& error) {
              ++s.stat_fit_failed;
              static int printed = 0;
              if (printed++ < 4) {
@@ -2833,7 +2809,7 @@ index d941071..0a87d6c 100644
              }
              return false;
          }
-@@ -5666,6 +7119,36 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -5666,6 +7104,36 @@ bool EndLights(const Frame& f, std::string& error) {
                              s.set_ids.height == depth.height;
          std::vector<GpuLight> lights;
          lights.reserve(s.seg_lights.size());
@@ -2870,7 +2846,7 @@ index d941071..0a87d6c 100644
          for (const GameLight& g : s.seg_lights) {
              GpuLight l{};
              for (int k = 0; k < 3; ++k) {
-@@ -5674,10 +7157,83 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -5674,10 +7142,83 @@ bool EndLights(const Frame& f, std::string& error) {
              }
              const double r2 = g.model == 2 ? double(g.value) * g.value : 1.0 / double(g.value);
              l.pos_k[3] = float(1.0 / (r2 * scale * scale));
@@ -2956,7 +2932,7 @@ index d941071..0a87d6c 100644
              l.phys[2] = l.pos_k[3]; // the game's range
              if (direct && kind == 0) {
                  // A real source: inverse square from its source, windowed out at its reach.
-@@ -5848,7 +7404,7 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -5848,7 +7389,7 @@ bool EndLights(const Frame& f, std::string& error) {
              if (dump_at > 0.0f && since >= dump_at + next * gap && next < count && !lights.empty()) {
                  ++next;
                  const float* iv = f.inv_view;
@@ -2965,7 +2941,7 @@ index d941071..0a87d6c 100644
                              since, s.frame, lights.size(), iv[3], iv[7], iv[11]);
                  static const float near = EnvFloat("BB_RT_LIGHT_DUMP_NEAR", 1e9f);
                  for (const GpuLight& l : lights) {
-@@ -5861,7 +7417,7 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -5861,7 +7402,7 @@ bool EndLights(const Frame& f, std::string& error) {
                      const bool spot = l.m[12] != 0.0f || l.m[13] != 0.0f || l.m[14] != 0.0f || l.m[15] != 0.0f;
                      float w[3];
                      for (int r = 0; r < 3; ++r) w[r] = iv[r * 4] * v[0] + iv[r * 4 + 1] * v[1] + iv[r * 4 + 2] * v[2] + iv[r * 4 + 3];
@@ -2974,7 +2950,7 @@ index d941071..0a87d6c 100644
                                  l.col[0], l.col[1], l.col[2], std::floor(l.col[3]), kind, spot ? "spot" : "    ", dist,
                                  w[0], w[1], w[2]);
                      if (spot) {
-@@ -5870,9 +7426,9 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -5870,9 +7411,9 @@ bool EndLights(const Frame& f, std::string& error) {
                          float aw[3];
                          for (int r = 0; r < 3; ++r) aw[r] = iv[r * 4] * a3[0] + iv[r * 4 + 1] * a3[1] + iv[r * 4 + 2] * a3[2];
                          const float al = std::sqrt(aw[0] * aw[0] + aw[1] * aw[1] + aw[2] * aw[2]);
@@ -2986,7 +2962,7 @@ index d941071..0a87d6c 100644
                  }
              }
          }
-@@ -5882,6 +7438,7 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -5882,6 +7423,7 @@ bool EndLights(const Frame& f, std::string& error) {
          const uint64_t bytes = lights.size() * sizeof(GpuLight);
          if (!s.lbuf[ring] || s.lbuf_bytes[ring] < s.lbuf_used + bytes) {
              const uint64_t size = std::max<uint64_t>((s.lbuf_used + bytes) * 2, 1 << 20);
@@ -2994,7 +2970,7 @@ index d941071..0a87d6c 100644
              s.lbuf[ring] = [s.device newBufferWithLength:size options:MTLResourceStorageModeShared];
              s.lbuf_bytes[ring] = s.lbuf[ring] ? size : 0;
              s.lbuf_used = 0;
-@@ -5896,21 +7453,18 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -5896,21 +7438,18 @@ bool EndLights(const Frame& f, std::string& error) {
          const uint32_t w = uint32_t(depth.width), h = uint32_t(depth.height);
          const uint32_t rw = (w + s.shadow_scale - 1) / s.shadow_scale;
          const uint32_t rh = (h + s.shadow_scale - 1) / s.shadow_scale;
@@ -3023,7 +2999,7 @@ index d941071..0a87d6c 100644
              s.tiles = [s.device newBufferWithLength:tiles_bytes options:MTLResourceStorageModePrivate];
              s.tiles_bytes = s.tiles ? tiles_bytes : 0;
          }
-@@ -5966,7 +7520,29 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -5966,7 +7505,29 @@ bool EndLights(const Frame& f, std::string& error) {
          L.pad3 = s.player_light;
          L.pad4 = s.motivated ? 1.0f : 0.0f;
          L.direct = direct ? 1u : 0u;
@@ -3054,7 +3030,7 @@ index d941071..0a87d6c 100644
          L.dl_spec = s.dl_spec;
          L.dl_wrap = s.dl_wrap;
          L.dl_clear = s.dl_clear;
-@@ -5977,17 +7553,17 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -5977,17 +7538,17 @@ bool EndLights(const Frame& f, std::string& error) {
              const float* iv = f.inv_view;
              {
                  const float* m2 = static_cast<const float*>(s.probe_buf.contents) + 1000;
@@ -3075,7 +3051,7 @@ index d941071..0a87d6c 100644
                          "camera forward %+.3f %+.3f %+.3f; scene hit %.3f m, depth %.3f m (instance %.0f)\n",
                          m[8], m[0], m[4], m[1], m[2], m[3], m[5], m[6], m[7], iv[2], iv[6], iv[10], m[9], m[10], m[11]);
              {
-@@ -5996,18 +7572,18 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -5996,18 +7557,18 @@ bool EndLights(const Frame& f, std::string& error) {
                  const int count = int(static_cast<const float*>(s.probe_buf.contents)[1199]);
                  for (int j = 0; j < std::min(count, 8); ++j) {
                      const float* t = all + j * 72;
@@ -3099,7 +3075,7 @@ index d941071..0a87d6c 100644
          }
          L.dl_clear_max = s.dl_clear_max;
          L.moon_max = s.moon_max;
-@@ -6054,6 +7630,7 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -6054,6 +7615,7 @@ bool EndLights(const Frame& f, std::string& error) {
              }
              if (!wl.empty()) {
                  if (!s.window_lights[ring]) {
@@ -3107,7 +3083,7 @@ index d941071..0a87d6c 100644
                      s.window_lights[ring] = [s.device newBufferWithLength:16 * sizeof(WindowLightHost)
                                                                    options:MTLResourceStorageModeShared];
                  }
-@@ -6085,6 +7662,7 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -6085,6 +7647,7 @@ bool EndLights(const Frame& f, std::string& error) {
          s.prev_size[0] = float(w);
          s.prev_size[1] = float(h);
          s.ratio_history = f.camera_valid;
@@ -3115,7 +3091,7 @@ index d941071..0a87d6c 100644
          const uint32_t base = (s.frame % SampleFrames) * SamplesPerFrame;
          const bool timing = s.timing;
          {
-@@ -6108,18 +7686,23 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -6108,18 +7671,23 @@ bool EndLights(const Frame& f, std::string& error) {
              [enc dispatchThreadgroups:MTLSizeMake(tiles_x, tiles_y, 1)
                  threadsPerThreadgroup:MTLSizeMake(TileSize, TileSize, 1)];
              [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -3141,7 +3117,7 @@ index d941071..0a87d6c 100644
                  s.probe_buf = [s.device newBufferWithLength:8192 options:MTLResourceStorageModeShared];
                  std::memset(s.probe_buf.contents, 0, 8192);
              }
-@@ -6127,6 +7710,45 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -6127,6 +7695,45 @@ bool EndLights(const Frame& f, std::string& error) {
              [enc setTexture:s.moon_own_tex ? s.moon_own_tex : s.ratio atIndex:6];
              [enc setTexture:L.has_extra ? s.gbuf_extra : s.ratio atIndex:7];
              [enc setBuffer:L.window_count && s.window_lights[ring] ? s.window_lights[ring] : s.probe_buf offset:0 atIndex:11];
@@ -3187,7 +3163,7 @@ index d941071..0a87d6c 100644
              [enc setTexture:s.moonlit_tex atIndex:8];
              s.moonlit_frame = s.frame;
              for (id<MTLResource> r in s.scene_alpha) {
-@@ -6141,6 +7763,7 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -6141,6 +7748,7 @@ bool EndLights(const Frame& f, std::string& error) {
              [enc setBuffer:s.tiles offset:0 atIndex:3];
              [enc setBytes:&P length:sizeof(P) atIndex:4];
              if (!s.shadow_counts) {
@@ -3195,7 +3171,7 @@ index d941071..0a87d6c 100644
                  s.shadow_counts = [s.device newBufferWithLength:32 * Ring options:MTLResourceStorageModeShared];
                  std::memset(s.shadow_counts.contents, 0, 32 * Ring);
              }
-@@ -6154,12 +7777,37 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -6154,12 +7762,37 @@ bool EndLights(const Frame& f, std::string& error) {
              }
              [enc setBuffer:s.shadow_counts offset:ring * 32 atIndex:5];
              [enc dispatchThreads:MTLSizeMake(rw, rh, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
@@ -3236,7 +3212,7 @@ index d941071..0a87d6c 100644
                  ReflParams RP{};
                  std::copy(f.inv_view, f.inv_view + 12, RP.inv_view);
                  std::copy(L.prev_view, L.prev_view + 12, RP.prev_view);
-@@ -6206,6 +7854,7 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -6206,6 +7839,7 @@ bool EndLights(const Frame& f, std::string& error) {
                  [enc setBuffer:s.sky_acc offset:0 atIndex:8];
                  [enc dispatchThreads:MTLSizeMake(rw, rh, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
                  s.refl_history = true;
@@ -3244,7 +3220,7 @@ index d941071..0a87d6c 100644
                  ++s.stat_refl_frames;
              }
              [enc endEncoding];
-@@ -6240,13 +7889,14 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -6240,13 +7874,14 @@ bool EndLights(const Frame& f, std::string& error) {
                                                 (s.debug_mode >= 19 && s.debug_mode <= 26) || s.debug_mode == 33
                                             ? s.debug_mode : (s.refl_split ? 2 : 0))};
              [enc setFragmentTexture:do_refl ? s.refls[s.frame & 1] : s.ratio atIndex:6];
@@ -3260,7 +3236,7 @@ index d941071..0a87d6c 100644
                  s.ncount = [s.device newBufferWithLength:(32 + 48 * 4) * 4 options:MTLResourceStorageModeShared];
                  std::memset(s.ncount.contents, 0, (32 + 48 * 4) * 4);
              }
-@@ -6260,21 +7910,49 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -6260,21 +7895,49 @@ bool EndLights(const Frame& f, std::string& error) {
          if (timing) {
              id<MTLCounterSampleBuffer> samples = s.samples;
              const double tick = s.tick_ns;
@@ -3315,7 +3291,7 @@ index d941071..0a87d6c 100644
          s.dbg_light_offset = offset;
          s.dbg_light_count = light_count;
          s.lights_frame = s.frame;
-@@ -6334,6 +8012,6 @@ float Exposure() {
+@@ -6334,6 +7997,6 @@ float Exposure() {
      auto& s = BbRt::St();
      const bool paused = !s.paused.load();
      s.paused.store(paused);
