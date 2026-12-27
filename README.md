@@ -51,7 +51,7 @@ so it can be turned off on its own.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `BB_RT_FILL_LAMP_MIN` | 2 | Colour sum dim lamps are raised to. 0: off |
+| `BB_RT_FILL_LAMP_MIN` | 2 | Colour sum dim lamps are raised to (from the lamp's brightest level, so a lamp the game fades out fades too). 0: off |
 | `BB_RT_LANTERN_GAIN` | 1 | Extra factor for raised wall and street lanterns |
 | `BB_RT_CHECKPOINT_GAIN` | 1 | Factor for the checkpoint lamp, on top of the floor |
 | `BB_RT_CHECKPOINT_FADE` | 60 | Frames over which that factor fades in |
@@ -79,6 +79,7 @@ so it can be turned off on its own.
 | `BB_RT_GLOW_STRENGTH` / `BB_RT_GLOW_RADIUS` / `BB_RT_GLOW_RANGE` / `BB_RT_GLOW_FLAME` | 1.2 / 5 / 1.8 / 1 | Their brightness, game-style radius (m), reach (x radius) and flame size (m) |
 | `BB_RT_GLOW_SKIP` / `BB_RT_GLOW_MERGE` | 1.5 / 2.5 | No glow lamp where a game light is within this (m); glow spots within this (m) share one |
 | `BB_RT_DIRECT_KEEP_OFF` | 1800 | No glow lamp either where the game drew a fixed flame in the last this many frames (it stops drawing far lamps' light) |
+| `BB_RT_GLOW_LOG` | 0 | 1: log each steady glow spot near the camera every 30 frames (colour, the nearest game light and lamp track) |
 | `BB_RT_GLOW_PS` | 5e224cb6 | Pixel shaders of the lit lamp glass whose vertices mark the glow lamps |
 | `BB_RT_GLOW_MIN_HITS` / `BB_RT_GLOW_MAX_DRIFT` / `BB_RT_GLOW_WARM_MAX` | 30 / 0.1 / 0.8 | A glow lamp counts once seen this often, drifting at most this far (m), with blue at most this share of red |
 | `BB_RT_GLOW_KEEP` / `BB_RT_GLOW_DIST` | 1800 / 40 | Glow lamps kept this many frames unseen, used within this distance (m) |
