@@ -1,21 +1,54 @@
 # bloodborne-mac-ray-tracing
 
-A fork of [kairess/bloodborne-mac-rt](https://github.com/kairess/bloodborne-mac-rt), the real-time
-ray tracing patch for [bloodborne-mac](https://github.com/bloodborne-native/bloodborne-mac) (the
-native macOS port of Bloodborne) on Apple Silicon's Metal ray tracing. This fork fixes its hangs
-and blinking shadows, makes it faster where many characters or lights are on screen, and adds the
-lamp and flame lighting of
-[bloodborne-pc-path-tracing](https://github.com/Joaovitor404silva/bloodborne-pc-path-tracing)
-(dim lamps as real light sources, flickering and swaying flames).
+Real-time ray tracing for [bloodborne-mac](https://github.com/bloodborne-native/bloodborne-mac)
+(the native macOS port of Bloodborne) on Apple Silicon's Metal ray tracing: shadows from every
+lamp, torch and the moon, dim lamps and fires as real light sources, flickering flames and lamp
+halos. It started as a fork of [kairess/bloodborne-mac-rt](https://github.com/kairess/bloodborne-mac-rt)
+(the ray tracing itself) and adds fixes and the lamp and flame lighting of
+[bloodborne-pc-path-tracing](https://github.com/Joaovitor404silva/bloodborne-pc-path-tracing).
 
-It is a patch, not a port: it changes the renderer of
-[bloodborne-runtime](https://github.com/bloodborne-native/bloodborne-runtime) (the runtime that
-bloodborne-mac v0.10.3 ships, commit `c61d264`), and you build the patched runtime yourself from
-source. `patches/0001-metal-ray-tracing.patch` is kairess's ray tracing, unchanged;
-`patches/0002-fork.patch` is everything this fork adds. Each addition has its own setting below,
-so it can be turned off on its own.
+## Install
 
-## This fork
+You need a Mac with Apple Silicon and macOS 15 or newer, and your own dump of Bloodborne
+(CUSA03173) with update 1.09, prepared as in bloodborne-mac's
+[Game files](https://github.com/bloodborne-native/bloodborne-mac/blob/main/docs/guide/game-files.md)
+guide. No game files are included. Hardware ray tracing starts with M3; on M1 and M2 it runs on
+the shader cores, much slower (untested).
+
+1. Download `Bloodborne-RT-…-macos-arm64.zip` from
+   [Releases](https://github.com/BitFlock/bloodborne-mac-ray-tracing/releases) and drag
+   **Bloodborne RT** to Applications.
+2. The app is not signed with an Apple Developer ID. The first time, open it, then allow it in
+   System Settings › Privacy & Security › **Open Anyway**. Or in Terminal:
+   `xattr -dr com.apple.quarantine "/Applications/Bloodborne RT.app"`.
+3. Choose your game folder and press Play. Ray tracing is on.
+
+**Bloodborne RT** is bloodborne-mac v0.10.3 with this repository's renderer in it; everything else
+is the official app, unchanged. It shares the official app's settings, profiles and saves, so
+don't run both at once. Its update notice is the official app's: ignore it here.
+
+- **F9** switches ray tracing off and on while playing, to compare. The in-game menu (**F1**) has
+  a **Ray tracing** switch under Graphics, applied on restart.
+- Settings go into the launcher's extra environment variables field (`NAME=value`, separated by
+  spaces); all are listed under [Settings](#settings) and in the tables below. A good start for the
+  game's own lighting with ray-traced shadows:
+
+  ```
+  BB_RT_LOOK=0 BB_RT_LIGHT_CLEAR=0.15 BB_RT_LIGHT_SIZE_MIN=0 BB_RT_LIGHT_SIZE_MAX=0.01 BB_RT_AMBIENT=0.1 BB_RT_AMBIENT_WARM=1 BB_RT_DIR_FILL=0.1 BB_RT_CHECKPOINT_GAIN=2 BB_RT_FILL_LAMP_MIN=6 BB_RT_EMITTER_FLICKER=2.5 BB_RT_EMITTER_STEADY_FLICKER=0.001 BB_RT_EMITTER_SWAY=0.001 BB_RT_FIXED_SWAY=0.001 BB_RT_SHADOW_HISTORY=4 BB_RT_SHADOW_SCALE=2 BB_RT_GRADE=1.8 BB_RT_GRADE_TINT=0.5 BB_RT_GRADE_VIGNETTE=0.35 BB_RT_AUTO_EXPOSURE=1 BB_RT_REFLECT=1 BB_RT_FOG=1
+  ```
+
+- The first minutes of each area stutter while the game's shaders are compiled.
+
+## How it is made
+
+It is a patch for [bloodborne-runtime](https://github.com/bloodborne-native/bloodborne-runtime)
+(the runtime that bloodborne-mac v0.10.3 ships, commit `c61d264`):
+`patches/0001-metal-ray-tracing.patch` is kairess's ray tracing, unchanged;
+`patches/0002-fork.patch` is everything this repository adds. Each addition has its own setting
+below, so it can be turned off on its own. `scripts/package.sh` builds the release app (see
+[Build](#build)).
+
+## What this repository adds
 
 **Fixes**
 
@@ -183,19 +216,11 @@ measurement).
 `BB_RT_LOOK=0` (or `rt_look=0`) keeps the shadows and the game's own lighting balance and drops
 the darker "real light" look.
 
-## Requirements
-
-- A Mac with Apple Silicon and macOS 15 or newer. Tested on an M5 Max (upstream) and an M4 Max
-  (this fork).
-  Hardware ray tracing starts with M3. On M1 and M2, Metal runs rays on the shader cores, so
-  expect a much lower frame rate (untested).
-- Your own dump of Bloodborne (CUSA03173) with update 1.09, prepared as in bloodborne-mac's
-  [Game files](https://github.com/bloodborne-native/bloodborne-mac/blob/main/docs/guide/game-files.md)
-  guide. No game files are in this repository.
-- What bloodborne-runtime needs to build: Xcode's command line tools and
-  `brew install bash pkgconf glslang nasm cmake ninja spirv-tools clang-format`.
-
 ## Build
+
+To build it yourself instead of installing the release, you need what bloodborne-runtime needs:
+Xcode's command line tools and
+`brew install bash pkgconf glslang nasm cmake ninja spirv-tools clang-format`.
 
 ```bash
 git clone https://github.com/BitFlock/bloodborne-mac-ray-tracing.git
@@ -209,7 +234,7 @@ what is new, and if a patch changed it puts `runtime/`'s sources back and applie
 again (the build output and dependencies stay). The first build also
 builds the runtime's dependencies (`runtime/deps/`), which takes about an hour on smaller Macs.
 
-## Run
+### Run the build
 
 ```bash
 BB_GAME_DIR=/path/to/CUSA03173 bash runtime/run.sh
@@ -227,13 +252,23 @@ BB_GAME_DIR=/path/to/CUSA03173 bash runtime/run.sh
 - The first start after building recompiles the game's shaders, so expect stutter for the first
   minutes of each area.
 
-Using this build inside the bloodborne-mac app (replacing its `libbbgpu.dylib` and `bb-probe`) is
-not supported or tested.
+### Package the app
+
+```bash
+bash scripts/package.sh rt1
+```
+
+builds, downloads bloodborne-mac v0.10.3's app (checked by its SHA-256), puts the build's
+`bb-probe` and `libbbgpu.dylib` in it as **Bloodborne RT** and writes
+`dist/Bloodborne-RT-v0.10.3-rt1-macos-arm64.zip` with `dist/SHA256SUMS.txt`. Every other file of
+the app stays the official download's.
 
 ## Settings
 
-Every ray tracing setting can be given in `bbport.ini` as `rt_<name>=<value>`, which becomes the
-environment variable `BB_RT_<NAME>`. A variable already set in the environment wins.
+Every ray tracing setting is an environment variable `BB_RT_<NAME>`: in the app, put it in the
+launcher's extra environment variables field (the launcher drops `rt_*` keys from `bbport.ini`).
+With `run.sh` it can also be given in `bbport.ini` as `rt_<name>=<value>`; a variable already set
+in the environment wins.
 
 | `bbport.ini` | Default | What it does |
 | --- | --- | --- |
@@ -281,7 +316,7 @@ settings go through the runtime's own `bbport.ini` and menu.
 ## Credits
 
 - [bloodborne-mac-rt](https://github.com/kairess/bloodborne-mac-rt) by kairess: the Metal ray
-  tracing patch this fork is built on (`patches/0001-metal-ray-tracing.patch`).
+  tracing patch this repository is built on (`patches/0001-metal-ray-tracing.patch`).
 - [bloodborne-runtime](https://github.com/bloodborne-native/bloodborne-runtime),
   [bloodborne-mac](https://github.com/bloodborne-native/bloodborne-mac) and
   [bloodborne-launcher](https://github.com/bloodborne-native/bloodborne-launcher) by
@@ -293,7 +328,9 @@ settings go through the runtime's own `bbport.ini` and menu.
 
 ## License
 
-GPL-2.0-or-later, as bloodborne-runtime and bloodborne-pc-path-tracing (`LICENSE`).
+GPL-2.0-or-later, as bloodborne-runtime and bloodborne-pc-path-tracing (`LICENSE`). The release
+app is bloodborne-mac's (GPL), with the components and licences its own release lists; its source
+is bloodborne-mac v0.10.3 and bloodborne-runtime `c61d264` with this repository's `patches/`.
 
 This is an unofficial fan project, not affiliated with Sony Interactive Entertainment,
 FromSoftware or Apple. *Bloodborne* is a trademark of Sony Interactive Entertainment.
