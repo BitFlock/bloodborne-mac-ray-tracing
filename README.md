@@ -72,8 +72,12 @@ so it can be turned off on its own.
 | `BB_RT_LAMP_HUE` | 1 | Warm lamp lights bluer than a flame take the flame's hue at the same brightness (with `BB_RT_LOOK=0`: the share the lamp floor adds). 0: the game's colour |
 | `BB_RT_AMBIENT_WARM` | 0 | Share of the warm part of the game's baked ambient kept (baked lamp glow), when above `BB_RT_AMBIENT`; the cool part keeps `BB_RT_AMBIENT`. 0: off |
 | `BB_RT_KEEP_DIST` | 40 | Static geometry out of view stays in the ray-traced scene while the camera is within this many metres of where it was drawn, however long ago. 0: 10 s (`BB_RT_KEEP`) |
-| `BB_RT_HALO` | 0.005 | Lamp halos: a glow round fixed flames along the view ray (bloodborne-pc-path-tracing's `HaloGlow`); strength, 0: off |
+| `BB_RT_HALO` | 0.005 | Lamp halos on the lamp glass the game draws (bloodborne-pc-path-tracing's `HaloGlow`, `BuildHalos`), right after the light composite; strength, 0: off |
 | `BB_RT_HALO_RADIUS` / `BB_RT_HALO_CORE` | 0.12 / 0.1 | The halo's Gaussian width and hot core (m) |
+| `BB_RT_HALO_MATCH` | 2 | A glow lamp takes its halo's colour and flicker from the nearest fixed flame light within this (m); none: no halo |
+| `BB_RT_GLOW_PS` | 5e224cb6 | Pixel shaders of the lit lamp glass whose vertices mark the glow lamps |
+| `BB_RT_GLOW_MIN_HITS` / `BB_RT_GLOW_MAX_DRIFT` / `BB_RT_GLOW_WARM_MAX` | 30 / 0.1 / 0.8 | A glow lamp counts once seen this often, drifting at most this far (m), with blue at most this share of red |
+| `BB_RT_GLOW_KEEP` / `BB_RT_GLOW_DIST` | 1800 / 40 | Glow lamps kept this many frames unseen, used within this distance (m) |
 | `BB_RT_SHADOW_CLAMP` | 1 | Light and moon shadow history clamped to the current frame's neighbourhood: edges stay steady, moving shadows do not trail. 0: plain history |
 | `BB_RT_MOON_SEED_STATIC` | 1 | The moon's soft-shadow sample fixed per pixel instead of new each frame. 0: new each frame |
 | `BB_RT_SHADOW_GNORMAL` | 1 | Light shadows use the G-buffer normal with `BB_RT_LOOK=0` too. 0: the normal rebuilt from depth |
@@ -111,9 +115,8 @@ What has been taken from
   - The baked ambient's cool part split from its warm part (`CutAmbient`), as
     `BB_RT_AMBIENT_WARM`.
   - Static geometry kept by distance instead of for 10 s (`KEEP_DIST`, `KEEP_UNUSED`).
-  - Lamp halos (`HaloGlow`, `BuildHalos`), with its formula and defaults. It anchors each halo on
-    the lamp glass the game draws; this port has no capture of that glass and anchors it on the
-    fixed flame light itself.
+  - Lamp halos: the capture of the lamp glass the game draws (`CaptureGlow`, `AddGlows`, the
+    steady glow lamps), `BuildHalos` and `HaloGlow`, drawn right after the light composite.
 
 **Open**
 

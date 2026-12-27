@@ -13,9 +13,9 @@ changed resets `runtime/`'s sources and applies everything again.
 
 - `0001-metal-ray-tracing.patch` is the upstream ray tracing patch (kairess). It adds most of the
   code, mainly `gpu/shim/bbnr_rt.mm`. It is never edited.
-- `0002-fork.patch` is all of this fork's fixes and additions. It touches only five files:
+- `0002-fork.patch` is all of this fork's fixes and additions. It touches only six files:
   `gpu/shim/bbnr_rt.mm`, `gpu/shim/bbnr_rt.h`,
-  `gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp`,
+  `gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp` and `vk_rasterizer.h`,
   `gpu/shadps4/video_core/renderer_metal/mtl_vk_layer.mm`,
   `gpu/shadps4/video_core/renderer_vulkan/vk_temporal_upscaler.cpp`.
 - `tools/rt_light_table.py` finds the game's light shaders (the light layouts in
