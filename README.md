@@ -111,7 +111,7 @@ below, so it can be turned off on its own. `scripts/package.sh` builds the relea
 | `BB_RT_GLOW` | 1 | Glow lamps: a light for each lit lamp glass the game draws without a light of its own (post and sewer lamps), up to `BB_RT_GLOW_MAX` (8) within `BB_RT_GLOW_DIST`. 0: off |
 | `BB_RT_GLOW_STRENGTH` / `BB_RT_GLOW_RADIUS` / `BB_RT_GLOW_RANGE` / `BB_RT_GLOW_FLAME` | 1.2 / 5 / 1.8 / 1 | Their brightness, game-style radius (m), reach (x radius) and flame size (m) |
 | `BB_RT_GLOW_SKIP` / `BB_RT_GLOW_MERGE` | 1.5 / 2.5 | No glow lamp where a game light is within this (m); glow spots within this (m) share one |
-| `BB_RT_DIRECT_KEEP_OFF` | 1800 | No glow lamp either where the game drew a fixed flame in the last this many frames (it stops drawing far lamps' light) |
+| `BB_RT_DIRECT_KEEP_OFF` | 1800 | A fixed lamp the game stops drawing (its own culling) stays lit, shadowed and a halo's light for this many frames after its last draw; no glow lamp there either. 0: off |
 | `BB_RT_GLOW_LOG` | 0 | 1: log each steady glow spot near the camera every 30 frames (colour, the nearest game light and lamp track) |
 | `BB_RT_GLOW_PS` | 5e224cb6 | Pixel shaders of the lit lamp glass whose vertices mark the glow lamps |
 | `BB_RT_GLOW_MIN_HITS` / `BB_RT_GLOW_MAX_DRIFT` / `BB_RT_GLOW_WARM_MAX` | 30 / 0.1 / 0.8 | A glow lamp counts once seen this often, drifting at most this far (m), with blue at most this share of red |
@@ -158,11 +158,12 @@ What has been taken from
   - Lamp halos: the capture of the lamp glass the game draws (`CaptureGlow`, `AddGlows`, the
     steady glow lamps), `BuildHalos` and `HaloGlow`, drawn right after the light composite.
   - Glow lamps (`AddGlowLights`): lights for the lamp glass the game draws without a light.
+  - Lamps kept where the game stops drawing them (`KeepOffscreenLight`, fixed emitters).
 
 **Open**
 
 - Shadows: the visibility of each light kept apart instead of one share per pixel.
-- Lights: warm fills and pulsing lights classed as the reference does, lights kept while off screen, and the flame-size light
+- Lights: warm fills and pulsing lights classed as the reference does, the rest of its off-screen light keep, and the flame-size light
   model.
 - Scene: thin cards letting moonlight through (`THIN_TRANSMIT`).
 - With `BB_RT_LOOK=1`: alpha test on GI and reflection rays, sky colour by direction and fill
