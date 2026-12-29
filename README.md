@@ -105,6 +105,7 @@ below, so it can be turned off on its own. `scripts/package.sh` builds the relea
 | `BB_RT_LAMP_HUE` | 1 | Warm lamp lights bluer than a flame take the flame's hue at the same brightness (with `BB_RT_LOOK=0`: the share the lamp floor adds). 0: the game's colour |
 | `BB_RT_AMBIENT_WARM` | 0 | Share of the warm part of the game's baked ambient kept (baked lamp glow), when above `BB_RT_AMBIENT`; the cool part keeps `BB_RT_AMBIENT`. 0: off |
 | `BB_RT_KEEP_DIST` | 40 | Static geometry out of view stays in the ray-traced scene while the camera is within this many metres of where it was drawn, however long ago. 0: 10 s (`BB_RT_KEEP`) |
+| `BB_RT_REFLECT_ALPHA` | 1 | Reflection rays pass the cutouts of alpha-tested surfaces (leaves, fences, lamp cages; bloodborne-pc-path-tracing's alpha test). 0: every surface solid |
 | `BB_RT_HALO` | 0.005 | Lamp halos on the lamp glass the game draws (bloodborne-pc-path-tracing's `HaloGlow`, `BuildHalos`), right after the light composite; strength, 0: off |
 | `BB_RT_HALO_RADIUS` / `BB_RT_HALO_CORE` | 0.12 / 0.1 | The halo's Gaussian width and hot core (m) |
 | `BB_RT_HALO_MATCH` | 2 | A glow lamp takes its halo's colour and flicker from the nearest fixed flame light within this (m); none: no halo |
@@ -159,12 +160,13 @@ What has been taken from
     steady glow lamps), `BuildHalos` and `HaloGlow`, drawn right after the light composite.
   - Glow lamps (`AddGlowLights`): lights for the lamp glass the game draws without a light.
   - Lamps kept where the game stops drawing them (`KeepOffscreenLight`, fixed emitters).
+  - The alpha test on reflection rays (`AlphaTestPasses`).
 
 **Open**
 
 - With either look: thin cards letting moonlight through (`THIN_TRANSMIT`), and the held torch
   told by its fire effect.
-- Reflections (`BB_RT_REFLECT`, also with `BB_RT_LOOK=0`): the alpha test on reflection rays, the
+- Reflections (`BB_RT_REFLECT`, also with `BB_RT_LOOK=0`): the
   sky's colour by direction and the learned sky image on misses, puddles and backed mirrors,
   water sheets, and halos in water (`MirrorHalo`).
 - With `BB_RT_LOOK=1` (its own lighting): the visibility of each light kept apart instead of one
