@@ -122,6 +122,8 @@ below, so it can be turned off on its own. `scripts/package.sh` builds the relea
 | `BB_RT_PICK` | 0 | Debug: from this many seconds after a level loads, log the light shadow rays per frame (per light, per blocking object, and one pixel). 0: off, no probe code on the GPU |
 | `BB_RT_PICK_FRAMES` | 240 | Debug: frames `BB_RT_PICK` logs |
 | `BB_RT_PICK_PX` | – | Debug: the pixel `BB_RT_PICK` records (`x,y` in the shadow pass's grid); unset: the first pixel found blinking |
+| `BB_RT_RUN_LOG` | – | Debug: also log frames whose light pass came in more than one run (each run's size, lights, moon and what ended it). A run that stops early is always logged |
+| `BB_RT_DEBUG_STOP` | 0 | Debug: 1 stops each light run once the scene is built, 2 runs the shadow pass but writes nothing into the game's image |
 | `BB_METAL_QUEUE_DEPTH` | 1024 | Command buffers Metal's queue may hold |
 
 The flicker and sway defaults come from bloodborne-pc-path-tracing, whose soft light sources and
