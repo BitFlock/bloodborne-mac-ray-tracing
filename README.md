@@ -162,15 +162,19 @@ What has been taken from
 
 **Open**
 
-- Shadows: the visibility of each light kept apart instead of one share per pixel.
-- Lights: warm fills and pulsing lights classed as the reference does, the rest of its off-screen light keep, and the flame-size light
-  model.
-- Scene: thin cards letting moonlight through (`THIN_TRANSMIT`).
-- With `BB_RT_LOOK=1`: alpha test on GI and reflection rays, sky colour by direction and fill
-  lights as sky on misses, GI dimmed by the game's fog, exposure that lifts dark geometry,
-  skipping the game's light draws, puddles and backed mirrors, a GI denoise, GI for the scaled
-  upscaler presets, a learned sky image, a second bounce, see-through glass, water sheets, the
-  moon's position from the sky, ReSTIR GI and the SHaRC radiance cache.
+- With either look: thin cards letting moonlight through (`THIN_TRANSMIT`), and the held torch
+  told by its fire effect.
+- Reflections (`BB_RT_REFLECT`, also with `BB_RT_LOOK=0`): the alpha test on reflection rays, the
+  sky's colour by direction and the learned sky image on misses, puddles and backed mirrors,
+  water sheets, and halos in water (`MirrorHalo`).
+- With `BB_RT_LOOK=1` (its own lighting): the visibility of each light kept apart instead of one
+  share per pixel, warm fills and pulsing lights in its light classes, the fill-light visibility
+  test, the rest of its off-screen light keep, the flame-size light model, skipping the game's
+  light draws, the moon's position from the sky, exposure that lifts dark geometry, and
+  see-through glass. (With `BB_RT_LOOK=0` the flame classes already follow its rules.)
+- GI (`BB_RT_GI`): the alpha test on GI rays, fill lights as sky on misses, GI dimmed by the
+  game's fog, a GI denoise, GI for the scaled upscaler presets, a second bounce, ReSTIR GI and the
+  SHaRC radiance cache.
 
 **Not portable (no Metal equivalent)**
 
