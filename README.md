@@ -106,6 +106,9 @@ below, so it can be turned off on its own. `scripts/package.sh` builds the relea
 | `BB_RT_AMBIENT_WARM` | 0 | Share of the warm part of the game's baked ambient kept (baked lamp glow), when above `BB_RT_AMBIENT`; the cool part keeps `BB_RT_AMBIENT`. 0: off |
 | `BB_RT_KEEP_DIST` | 40 | Static geometry out of view stays in the ray-traced scene while the camera is within this many metres of where it was drawn, however long ago. 0: 10 s (`BB_RT_KEEP`) |
 | `BB_RT_REFLECT_ALPHA` | 1 | Reflection rays pass the cutouts of alpha-tested surfaces (leaves, fences, lamp cages; bloodborne-pc-path-tracing's alpha test). 0: every surface solid |
+| `BB_RT_FOG_STRATIFIED` | 1 | Fog march offsets on the golden-ratio sequence per pixel instead of white noise (bloodborne-pc-path-tracing's `StepOffset`). 0: white noise |
+| `BB_RT_FOG_HISTORY_NEAR` | 1 | Fog history from the best-matching neighbour across a depth edge, blended 0.1 (its fog history). 0: restart at edges, 0.125 |
+| `BB_RT_FOG_SKY_SET` | 1 | A sky pixel's fog takes the light set of the first geometry below it (its `SetIdAt`). 0: its own |
 | `BB_RT_HALO` | 0.005 | Lamp halos on the lamp glass the game draws (bloodborne-pc-path-tracing's `HaloGlow`, `BuildHalos`), right after the light composite; strength, 0: off |
 | `BB_RT_HALO_RADIUS` / `BB_RT_HALO_CORE` | 0.12 / 0.1 | The halo's Gaussian width and hot core (m) |
 | `BB_RT_HALO_MATCH` | 2 | A glow lamp takes its halo's colour and flicker from the nearest fixed flame light within this (m); none: no halo |
@@ -161,6 +164,7 @@ What has been taken from
   - Glow lamps (`AddGlowLights`): lights for the lamp glass the game draws without a light.
   - Lamps kept where the game stops drawing them (`KeepOffscreenLight`, fixed emitters).
   - The alpha test on reflection rays (`AlphaTestPasses`).
+  - Its fog march fixes in kairess's fog shafts: `StepOffset`, the history's neighbour search, `SetIdAt`.
 
 **Open**
 
