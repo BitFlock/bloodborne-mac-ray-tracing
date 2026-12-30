@@ -109,6 +109,7 @@ below, so it can be turned off on its own. `scripts/package.sh` builds the relea
 | `BB_RT_FOG_STRATIFIED` | 1 | Fog march offsets on the golden-ratio sequence per pixel instead of white noise (bloodborne-pc-path-tracing's `StepOffset`). 0: white noise |
 | `BB_RT_FOG_HISTORY_NEAR` | 1 | Fog history from the best-matching neighbour across a depth edge, blended 0.1 (its fog history). 0: restart at edges, 0.125 |
 | `BB_RT_FOG_SKY_SET` | 1 | A sky pixel's fog takes the light set of the first geometry below it (its `SetIdAt`). 0: its own |
+| `BB_RT_LEAF_THROUGH` | 3 | Light through leaves (BigYig's `LeafTransmission`): a lamp or moon shadow ray passes a leaf with the chance 0.12 x this, so shadows under foliage are lighter and dappled. Hair and capes always block. 0: leaves block |
 | `BB_RT_HALO` | 0.005 | Lamp halos on the lamp glass the game draws (bloodborne-pc-path-tracing's `HaloGlow`, `BuildHalos`), right after the light composite; strength, 0: off |
 | `BB_RT_HALO_RADIUS` / `BB_RT_HALO_CORE` | 0.12 / 0.1 | The halo's Gaussian width and hot core (m) |
 | `BB_RT_HALO_MATCH` | 2 | A glow lamp takes its halo's colour and flicker from the nearest fixed flame light within this (m); none: no halo |
@@ -168,8 +169,8 @@ What has been taken from
 
 **Open**
 
-- With either look: thin cards letting moonlight through (`THIN_TRANSMIT`), and the held torch
-  told by its fire effect.
+- With either look: the backlit leaves of `THIN_TRANSMIT` (BigYig's light through leaves is
+  ported instead), and the held torch told by its fire effect.
 - Reflections (`BB_RT_REFLECT`, also with `BB_RT_LOOK=0`): the
   sky's colour by direction and the learned sky image on misses, puddles and backed mirrors,
   water sheets, and halos in water (`MirrorHalo`).
