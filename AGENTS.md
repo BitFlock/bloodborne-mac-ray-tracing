@@ -36,6 +36,8 @@ changed resets `runtime/`'s sources and applies everything again.
   user's git identity).
 - Commit messages say what changed and why; no status notes such as "not yet seen in game".
 - Never push (plain or forced) without the user's explicit OK for that push.
+- A diagnostic written for one bug hunt (a log line, a debug switch, a probe) is removed once the
+  bug is solved: no leftover diagnostics in the patch.
 - Every new setting goes into the README's settings table with its default.
 - Keep `README.md` short: lists of fixes and additions, and the settings table.
 
@@ -153,12 +155,8 @@ The user's shell is fish: commands for the user to run go in fish syntax.
   (bloodborne_path_tracing's `rt_lamp_marks.txt` keys lamps the same way).
 - `BB_RT_DEBUG=7` draws a disc at every light, `6` the visible share, `14` local lights, `18`
   light classes.
-- Shadows that blink or vanish: `BB_RT_PICK=<s>` logs, per frame, each light's
-  pixels reached, traced, blocked and untraced, the objects whose blocked rays jumped (with
-  their kind, BLAS frame and ray mask, or "NOT in this frame's TLAS"), and one pixel's rays (the
-  first found flipping on the same surface, or `BB_RT_PICK_PX=x,y`). The user need not aim:
-  the per-light and per-object lines cover the whole screen. A third-person camera puts the
-  hunter at the screen's centre, so a fixed centre pixel is useless.
+- The light pass logs why a run stopped or was skipped (rate-limited, `Ray tracing: frame N:`)
+  and, when its inputs differ in size, `input sizes:` with each one.
 - A hang: the log has a `GPU watchdog` line ("threads are waiting for each other": CPU side;
   "the GPU is stuck": GPU side). Sample the game process with
   `sample $(pgrep -x bb-probe) 10 -file "$TMPDIR/bb-sample.txt"` while it hangs (the launcher

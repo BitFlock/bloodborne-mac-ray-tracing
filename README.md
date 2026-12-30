@@ -117,18 +117,12 @@ below, so it can be turned off on its own. `scripts/package.sh` builds the relea
 | `BB_RT_GLOW_STRENGTH` / `BB_RT_GLOW_RADIUS` / `BB_RT_GLOW_RANGE` / `BB_RT_GLOW_FLAME` | 1.2 / 5 / 1.8 / 1 | Their brightness, game-style radius (m), reach (x radius) and flame size (m) |
 | `BB_RT_GLOW_SKIP` / `BB_RT_GLOW_MERGE` | 1.5 / 2.5 | No glow lamp where a game light is within this (m); glow spots within this (m) share one |
 | `BB_RT_DIRECT_KEEP_OFF` | 1800 | A fixed lamp the game stops drawing (its own culling) stays lit, shadowed and a halo's light for this many frames after its last draw; no glow lamp there either. 0: off |
-| `BB_RT_GLOW_LOG` | 0 | 1: log each steady glow spot near the camera every 30 frames (colour, the nearest game light and lamp track) |
 | `BB_RT_GLOW_PS` | 5e224cb6 | Pixel shaders of the lit lamp glass whose vertices mark the glow lamps |
 | `BB_RT_GLOW_MIN_HITS` / `BB_RT_GLOW_MAX_DRIFT` / `BB_RT_GLOW_WARM_MAX` | 30 / 0.1 / 0.8 | A glow lamp counts once seen this often, drifting at most this far (m), with blue at most this share of red |
 | `BB_RT_GLOW_KEEP` / `BB_RT_GLOW_DIST` | 1800 / 40 | Glow lamps kept this many frames unseen, used within this distance (m) |
 | `BB_RT_SHADOW_CLAMP` | 1 | Light and moon shadow history clamped to the current frame's neighbourhood: edges stay steady, moving shadows do not trail. 0: plain history |
 | `BB_RT_MOON_SEED_STATIC` | 1 | The moon's soft-shadow sample fixed per pixel instead of new each frame. 0: new each frame |
 | `BB_RT_SHADOW_GNORMAL` | 1 | Light shadows use the G-buffer normal with `BB_RT_LOOK=0` too. 0: the normal rebuilt from depth |
-| `BB_RT_PICK` | 0 | Debug: from this many seconds after a level loads, log the light shadow rays per frame (per light, per blocking object, and one pixel). 0: off, no probe code on the GPU |
-| `BB_RT_PICK_FRAMES` | 240 | Debug: frames `BB_RT_PICK` logs |
-| `BB_RT_PICK_PX` | – | Debug: the pixel `BB_RT_PICK` records (`x,y` in the shadow pass's grid); unset: the first pixel found blinking |
-| `BB_RT_RUN_LOG` | – | Debug: also log frames whose light pass came in more than one run (each run's size, lights, moon and what ended it). A run that stops early is always logged |
-| `BB_RT_DEBUG_STOP` | 0 | Debug: 1 stops each light run once the scene is built, 2 runs the shadow pass but writes nothing into the game's image |
 | `BB_METAL_QUEUE_DEPTH` | 1024 | Command buffers Metal's queue may hold |
 
 The flicker and sway defaults come from bloodborne-pc-path-tracing, whose soft light sources and

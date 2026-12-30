@@ -23,18 +23,10 @@ index abfa3ff..831fff0 100644
              std::printf("Metal backend: failed to make a Metal command queue\n");
              frame_enabled = false;
 diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
-index 95f1cf0..8e39962 100644
+index 95f1cf0..990836e 100644
 --- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
 +++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
-@@ -45,6 +45,7 @@
- #include "video_core/renderer_vulkan/vk_gpu_labels.h"
- #include "video_core/renderer_vulkan/vk_indirect_guard.h"
- #include "video_core/renderer_vulkan/vk_occlusion.h"
-+extern "C" int bbgpu_rt_state(void); // bloodborne-mac-rt (gpu/shim/bbnr_rt.mm)
- #include "video_core/renderer_vulkan/vk_timestamps.h"
- #include "video_core/texture_cache/image_view.h"
- #include "video_core/texture_cache/texture_cache.h"
-@@ -840,19 +841,15 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
+@@ -840,19 +840,15 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
                                             target.info.size.height);
                  }
                  if (i == 3) {
@@ -57,62 +49,15 @@ index 95f1cf0..8e39962 100644
                      if (!logged) formats += " (albedo)";
                  }
              }
-@@ -1801,6 +1798,12 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
-     }
-     const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline({}, prepared);
-     const PreparedDraw* used_prepared = pipeline_cache.UsedPrepared();
-+#if BB_METAL_BACKEND
-+    if (BbRt::Requested()) {
-+        rt_draws_frame.fetch_add(1, std::memory_order_relaxed);
-+        if (!pipeline) rt_draws_no_pipeline.fetch_add(1, std::memory_order_relaxed);
-+    }
-+#endif
-     if (prepared) {
-         draw_prep->Count(pipeline != nullptr &&
-                          prepared->state.load(std::memory_order_acquire) == PreparedDraw::Ready &&
-@@ -1879,7 +1882,40 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
-         FrameCapture::IsDisplayBuffer(regs.color_buffers[0].Address())) {
+@@ -1880,6 +1876,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
          scene_started = false;
          camera_motion->OnDisplayPass(cb_descs[0].first);
--        if (rt_lights_open) RtLightsClose();
-+        if (rt_lights_open) {
-+            BbRt::NoteRunEnd(0, "the display pass");
-+            RtLightsClose();
-+        }
-+        // Each unknown shader on the light targets once, with this frame's lamps and moon.
-+        for (const auto& [hash, draws] : rt_unknown_frame) {
-+            if (rt_unknown_seen.size() < 512 && rt_unknown_seen.insert(hash).second) {
-+                std::printf("Ray tracing: draw on the light targets with an unknown pixel shader %016llx "
-+                            "(%u draws in the frame; lamps %s, moon %s)\n",
-+                            (unsigned long long)hash, draws, rt_frame_lamps ? "yes" : "NONE",
-+                            rt_frame_moon ? "yes" : "no");
-+            }
-+        }
-+        rt_unknown_frame.clear();
-+        // The frame's lamp draws, when some were not taken or there were none with the moon (one
-+        // line a second at most).
-+        ++rt_lamp_frame;
-+        // Paused (F9): always, to compare with the game's own draws.
-+        if ((rt_lamp_taken < rt_lamp_draws || (rt_lamp_draws == 0 && rt_frame_moon) || rt_lamp_indirect ||
-+             bbgpu_rt_state() == 0) &&
-+            rt_lamp_frame >= rt_lamp_logged + 60) {
-+            rt_lamp_logged = rt_lamp_frame;
-+            std::printf("Ray tracing: lamp draws in frame %llu: %u, %u without a specular target, %u without "
-+                        "depth, %u taken into a light run, %u indirect (moon %s; %u draws in the frame, %u "
-+                        "without a pipeline; ray tracing %s)\n",
-+                        (unsigned long long)rt_lamp_frame, rt_lamp_draws, rt_lamp_no_spec, rt_lamp_no_depth,
-+                        rt_lamp_taken, rt_lamp_indirect, rt_frame_moon ? "yes" : "no", rt_draws_frame.load(),
-+                        rt_draws_no_pipeline.load(), bbgpu_rt_state() == 0 ? "paused (F9)" : "on");
-+        }
-+        rt_lamp_draws = rt_lamp_no_spec = rt_lamp_no_depth = rt_lamp_taken = rt_lamp_indirect = 0;
-+        rt_draws_frame.store(0);
-+        rt_draws_no_pipeline.store(0);
-+        rt_frame_lamps = rt_frame_moon = false;
+         if (rt_lights_open) RtLightsClose();
 +        if (rt_halo_pending) RtHalosAfterComposite();
          if (BbRt::Requested()) BbRt::FrameStart(); // bloodborne-mac-rt: the next frame's draws
          if (upscaler->OnFrameStart()) {
              // bbport: the upscaler switched on or off, or its size changed (rare): no frame
-@@ -1962,6 +1998,14 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+@@ -1962,6 +1959,14 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
          return;
      }
  #if BB_METAL_BACKEND
@@ -127,7 +72,7 @@ index 95f1cf0..8e39962 100644
      if (rt_light_shader) {
          BbRt::AddLights(static_cast<const BbRt::LightShader*>(rt_light_shader), rt_light_data.data(),
                          rt_light_bytes.data());
-@@ -1986,8 +2030,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+@@ -1986,8 +1991,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
              std::printf("Ray tracing: light shader %016llx textures:%s\n", (unsigned long long)rt_light_ps, list.c_str());
          }
          if (slot >= 0 && slot < 8 && rt_light_img_id[slot]) {
@@ -140,7 +85,7 @@ index 95f1cf0..8e39962 100644
          }
          rt_light_img_id.fill({});
      }
-@@ -1996,9 +2042,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+@@ -1996,9 +2003,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
          rt_fog_buffer = nullptr;
      }
      if (rt_dir_buffer) {
@@ -151,28 +96,7 @@ index 95f1cf0..8e39962 100644
          BbRt::AddLightSets(rt_dir_buffer, rt_dir_offset, rt_dir_bytes, mask);
          rt_dir_buffer = nullptr;
          rt_dir_sets = -1;
-@@ -2302,6 +2346,12 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
- void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_indexed,
-                                     const IndirectDraw& indirect) {
-     buffer_cache.NewPacket();
-+#if BB_METAL_BACKEND
-+    if (BbRt::Requested()) {
-+        const auto* ips = pipeline ? pipeline->GetStages()[u32(Shader::SwStage::Fragment)] : nullptr;
-+        if (ips && BbRt::FindLightShader(ips->pgm_hash)) ++rt_lamp_indirect;
-+    }
-+#endif
-     if (FrameCapture::Active()) {
-         FrameCapture::BeginCommand("draw_indirect", device.CurrentTick(),
-                                    device.CompletedTick());
-@@ -2443,6 +2493,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
-             std::printf("Ray tracing: light run ends at dispatch cs %016llx\n",
-                         (unsigned long long)pipeline->GetStage(Shader::SwStage::Compute).pgm_hash);
-         }
-+        BbRt::NoteRunEnd(pipeline->GetStage(Shader::SwStage::Compute).pgm_hash, "a compute dispatch writing images");
-         RtLightsClose();
-     }
- #endif
-@@ -3865,7 +3916,10 @@ void TraceShaderBinding(const Shader::Info& stage, VAddr addr, u64 size, bool wr
+@@ -3865,7 +3870,10 @@ void TraceShaderBinding(const Shader::Info& stage, VAddr addr, u64 size, bool wr
  
  #if BB_METAL_BACKEND
  extern "C" unsigned long long bbgpu_level_anchor_us(int* confirmed);
@@ -183,32 +107,8 @@ index 95f1cf0..8e39962 100644
      rt_fog_ps = 0;
      rt_fog_buffer = nullptr;
      rt_light_shader = nullptr;
-@@ -3883,6 +3937,19 @@ void Rasterizer::RtLightsBeforeDraw(const GraphicsPipeline* pipeline) {
-     rt_dir_sets = -1;
-     rt_dir_buffer = nullptr;
-     const VideoCore::ImageId target = cb_descs[0].first;
-+    // Diagnostics: a draw on the light pass's targets that is neither a light nor the composite.
-+    // The light table (bbnr_rt_lights.inc) holds the light shaders seen when it was made; a lamp
-+    // drawn with another variant gives no light, no shadow and no halo.
-+    if (shader) {
-+        rt_frame_lamps = true;
-+        ++rt_lamp_draws;
-+        if (target && !cb_descs[1].first) ++rt_lamp_no_spec;
-+        if (target && !db_desc.first) ++rt_lamp_no_depth;
-+    }
-+    if (directional) rt_frame_moon = true;
-+    if (ps && !shader && !directional && !rt_fog_ps && rt_light_target && target == rt_light_target) {
-+        ++rt_unknown_frame[ps->pgm_hash];
-+    }
-     {
-         // BB_RT_DRAW_LOG=<seconds>: from then, the draws of one frame's light pass and the 40 after
-         // it (pixel shader, targets, whether they are the light targets), once.
-@@ -3916,28 +3983,37 @@ void Rasterizer::RtLightsBeforeDraw(const GraphicsPipeline* pipeline) {
-                         (unsigned long long)(ps ? ps->pgm_hash : 0),
-                         shader ? "other targets" : "not a light shader");
+@@ -3918,26 +3926,33 @@ void Rasterizer::RtLightsBeforeDraw(const GraphicsPipeline* pipeline) {
          }
-+        BbRt::NoteRunEnd(ps ? ps->pgm_hash : 0,
-+                         (shader || directional) ? "a light draw on other targets" : "a draw that is no light");
          RtLightsClose();
      }
 +    // BB_RT_HALO: the light composite (the fog draw) gets the lamp halos into its target right after
@@ -250,15 +150,7 @@ index 95f1cf0..8e39962 100644
              return;
          }
          rt_lights_open = true;
-@@ -3959,6 +4035,7 @@ void Rasterizer::RtLightsBeforeDraw(const GraphicsPipeline* pipeline) {
-         BbRt::BeginLocalLights(MetalLayer::MetalCommandBuffer(static_cast<VkCommandBuffer>(cmd)), error);
-     }
-     rt_run_local = true;
-+    ++rt_lamp_taken;
-     rt_light_shader = shader;
-     rt_light_data.fill(nullptr);
-     rt_light_bytes.fill(0);
-@@ -4038,13 +4115,13 @@ void Rasterizer::RtLightsClose() {
+@@ -4038,13 +4053,13 @@ void Rasterizer::RtLightsClose() {
      BbRt::Frame frame{
          .command_buffer = MetalLayer::MetalCommandBuffer(static_cast<VkCommandBuffer>(cmd)),
          .scene = nullptr,
@@ -275,7 +167,7 @@ index 95f1cf0..8e39962 100644
          .proj = {proj[0], proj[1], proj[2], proj[3]},
          .jitter = {jitter[0], jitter[1]},
          .reset = false,
-@@ -4060,8 +4137,169 @@ void Rasterizer::RtLightsClose() {
+@@ -4060,8 +4075,169 @@ void Rasterizer::RtLightsClose() {
      }
      std::string error;
      if (!BbRt::EndLights(frame, error) && !error.empty()) {
@@ -446,7 +338,7 @@ index 95f1cf0..8e39962 100644
      }
  }
  #endif
-@@ -4569,6 +4807,24 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
+@@ -4569,6 +4745,24 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                  }
              }
  
@@ -471,7 +363,7 @@ index 95f1cf0..8e39962 100644
              // bbport: a proxied scene image sampled with normalized coordinates reads the proxy:
              // no resample to the native size (the native image is not touched).
              if (binding_proxy_ok[binding_index] && !is_storage && !binding.force_general &&
-@@ -4602,22 +4858,6 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
+@@ -4602,22 +4796,6 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
              if (FrameCapture::Active()) {
                  FrameCapture::Sampled(image.info, is_storage);
              }
@@ -494,7 +386,7 @@ index 95f1cf0..8e39962 100644
  
              u64 view = image_view.Native();
              u32 layout = runtime.BindingLayout(image);
-@@ -4822,6 +5062,19 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
+@@ -4822,6 +5000,19 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
          image.binding.is_bound = 1u;
          bound_images.emplace_back(entry.id);
          image.usage.texture = 1u;
@@ -515,21 +407,10 @@ index 95f1cf0..8e39962 100644
              image_infos.push_back(
                  {.view = entry.view,
 diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
-index 24b8c58..0b99f04 100644
+index 24b8c58..d57e6d7 100644
 --- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
 +++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
-@@ -3,6 +3,10 @@
- 
- #pragma once
- 
-+#include <unordered_map>
-+#include <unordered_set>
-+
-+#include <atomic>
- #include <chrono>
- #include <condition_variable>
- #include <deque>
-@@ -488,6 +492,15 @@ private:
+@@ -488,6 +488,15 @@ private:
      // its pixel shader's buffers as bound (BindBuffers); the run's end shadows what it added.
      void RtLightsBeforeDraw(const GraphicsPipeline* pipeline);
      void RtLightsClose();
@@ -545,23 +426,12 @@ index 24b8c58..0b99f04 100644
      void RtProbeConstants(const Shader::Info& stage, u32 buffer_index, u8* data, u64 bytes, bool ring);
      const void* rt_light_shader = nullptr; ///< this draw's BbRt::LightShader
      u64 rt_light_ps = 0;
-@@ -506,6 +519,19 @@ private:
+@@ -506,6 +515,8 @@ private:
      VideoCore::ImageId rt_albedo_image_id{}; ///< the texture that feeds this draw's albedo target
      std::array<VideoCore::ImageId, 8> rt_light_img_id{}; ///< a local light draw's textures (0: normals)
      u64 rt_fog_ps = 0;               ///< the light composite (fog) draw: its fog sets (buffer 0)
 +    VideoCore::ImageId rt_halo_target{}; ///< BB_RT_HALO: the light composite's colour target
 +    bool rt_halo_pending = false;        ///< ... its halos still to draw (at the next draw)
-+    // Diagnostics: draws on the light pass's targets whose pixel shader is no known light shader
-+    // (this frame's, by hash), those already logged, and whether the frame drew lamps / the moon.
-+    std::unordered_map<u64, u32> rt_unknown_frame;
-+    std::unordered_set<u64> rt_unknown_seen;
-+    bool rt_frame_lamps = false, rt_frame_moon = false;
-+    // ... the frame's lamp draws (known light shaders): all, without a specular target, without
-+    // depth, taken into a light run; and the frame the last such line was written.
-+    u32 rt_lamp_draws = 0, rt_lamp_no_spec = 0, rt_lamp_no_depth = 0, rt_lamp_taken = 0;
-+    u64 rt_lamp_frame = 0, rt_lamp_logged = 0;
-+    u32 rt_lamp_indirect = 0;                      ///< ... indirect lamp draws (they skip the hook)
-+    std::atomic<u32> rt_draws_frame{0}, rt_draws_no_pipeline{0}; ///< ... all draws, those without a pipeline
      void* rt_fog_buffer = nullptr;
      u64 rt_fog_offset = 0, rt_fog_bytes = 0;
      /// bbport: stand-ins for null descriptors when the driver has none (MoltenVK), else null.
@@ -607,7 +477,7 @@ index 6542cc9..960866c 100644
      const bool reduced = ReducedScene(color) && scene_targets.EligibleScene(depth);
      const u32 w = reduced ? scene_targets.Size().width : ow;
 diff --git a/gpu/shim/bbnr_rt.h b/gpu/shim/bbnr_rt.h
-index 4e0c546..5ef87cf 100644
+index 4e0c546..bf8dd09 100644
 --- a/gpu/shim/bbnr_rt.h
 +++ b/gpu/shim/bbnr_rt.h
 @@ -47,6 +47,8 @@ bool Requested();
@@ -619,7 +489,7 @@ index 4e0c546..5ef87cf 100644
  
  /// One G-buffer draw whose clip positions object motion stored this frame: position of index
  /// `i` of instance `k` at positions[store + i + slot_bias + k * vertices].
-@@ -98,6 +100,22 @@ struct Frame {
+@@ -98,6 +100,20 @@ struct Frame {
  /// Encodes the frame's passes into `command_buffer`. False (nothing encoded) with `error`.
  bool Encode(const Frame& frame, std::string& error);
  
@@ -636,14 +506,12 @@ index 4e0c546..5ef87cf 100644
 +/// Diagnostics: a line for the log, at most one of each kind (the text before its first ':') every
 +/// 30 frames.
 +void Note(const char* what);
-+/// Diagnostics: what ended the open light run (the draw's pixel shader, and why).
-+void NoteRunEnd(uint64_t ps_hash, const char* why);
 +
  /// A light shader of the game (by pixel shader program hash), or nullptr.
  struct LightShader;
  const LightShader* FindLightShader(uint64_t ps_hash);
 diff --git a/gpu/shim/bbnr_rt.mm b/gpu/shim/bbnr_rt.mm
-index d941071..ea8544e 100644
+index d941071..a2489a6 100644
 --- a/gpu/shim/bbnr_rt.mm
 +++ b/gpu/shim/bbnr_rt.mm
 @@ -10,10 +10,12 @@
@@ -716,7 +584,7 @@ index d941071..ea8544e 100644
  }
  
  struct InstRec {
-@@ -427,6 +463,176 @@ static bool blocked_ray(ray r, instance_acceleration_structure accel, device con
+@@ -427,6 +463,81 @@ static bool blocked_ray(ray r, instance_acceleration_structure accel, device con
      return q.get_committed_intersection_type() != intersection_type::none;
  }
  
@@ -795,105 +663,10 @@ index d941071..ea8544e 100644
 +    return h;
 +}
 +
-+// BB_RT_PICK: blocked_ray at one pixel, recorded. o[0] blocked, o[1] the committed instance (-1),
-+// o[2] its distance, o[3] alpha-tested candidates sampled, o[4] of them rejected (alpha < 0.5),
-+// o[5] the first rejected instance (-1), o[6] the nearest instance of any mask, opaque (-1),
-+// o[7] its distance, o[8] candidates seen.
-+static bool pick_ray(ray r, instance_acceleration_structure accel, device const InstRec* recs,
-+                     device const TexSlot* texs, uint alpha_max, device float* o) {
-+    intersection_params prm;
-+    prm.assume_geometry_type(geometry_type::triangle);
-+    prm.accept_any_intersection(false);
-+    intersection_query<triangle_data, instancing> q(r, accel, 1u, prm);
-+    uint alpha_tests = 0u, rejected = 0u, seen = 0u;
-+    float first_rejected = -1.0f;
-+    while (q.next()) {
-+        ++seen;
-+        const uint inst = q.get_candidate_instance_id();
-+        bool solid = true;
-+        if ((recs[inst].flags & 1u) != 0) {
-+            if (alpha_max != 0u && ++alpha_tests > alpha_max) {
-+                q.commit_triangle_intersection();
-+                continue;
-+            }
-+            const uint prim = q.get_candidate_primitive_id();
-+            const float2 b = q.get_candidate_triangle_barycentric_coord();
-+            device const uint* c = recs[inst].uvs + prim * 4;
-+            const float2 uv = float2(as_type<half2>(c[0])) * (1.0f - b.x - b.y) +
-+                              float2(as_type<half2>(c[1])) * b.x + float2(as_type<half2>(c[2])) * b.y;
-+            const float4 v = texs[recs[inst].tex].t.sample(alpha_sampler, uv, level(0));
-+            solid = v[(recs[inst].flags >> 1) & 3u] >= 0.5f;
-+            if (alpha_max == 0u) ++alpha_tests;
-+            if (!solid) {
-+                ++rejected;
-+                if (first_rejected < 0.0f) first_rejected = float(inst);
-+            }
-+        }
-+        if (solid) q.commit_triangle_intersection();
-+    }
-+    const bool hit = q.get_committed_intersection_type() != intersection_type::none;
-+    o[0] = hit ? 1.0f : 0.0f;
-+    o[1] = hit ? float(q.get_committed_instance_id()) : -1.0f;
-+    o[2] = hit ? q.get_committed_distance() : -1.0f;
-+    o[3] = float(alpha_tests);
-+    o[4] = float(rejected);
-+    o[5] = first_rejected;
-+    o[8] = float(seen);
-+    intersector<triangle_data, instancing> any;
-+    any.assume_geometry_type(geometry_type::triangle);
-+    any.force_opacity(forced_opacity::opaque);
-+    any.accept_any_intersection(false);
-+    const auto h = any.intersect(r, accel, 0xFFu);
-+    const bool hit2 = h.type == intersection_type::triangle;
-+    o[6] = hit2 ? float(h.instance_id) : -1.0f;
-+    o[7] = hit2 ? h.distance : -1.0f;
-+    return hit;
-+}
-+
-+// BB_RT_PICK: rt_shadow is specialized with this true only when picking, so without it the GPU runs
-+// no probe code (nor allocates its registers). Undefined (other pipelines): false.
-+constant bool kPickIn [[function_constant(0)]];
-+constant bool kPick = is_function_constant_defined(kPickIn) && kPickIn;
-+
-+// BB_RT_PICK: blocked_ray, also telling the blocking instance (-1: none).
-+static int blocked_inst(ray r, instance_acceleration_structure accel, device const InstRec* recs,
-+                        device const TexSlot* texs, uint alpha_max) {
-+    intersection_params prm;
-+    prm.assume_geometry_type(geometry_type::triangle);
-+    prm.accept_any_intersection(true);
-+    intersection_query<triangle_data, instancing> q(r, accel, 1u, prm);
-+    uint alpha_tests = 0u;
-+    while (q.next()) {
-+        const uint inst = q.get_candidate_instance_id();
-+        bool solid = true;
-+        if ((recs[inst].flags & 1u) != 0) {
-+            if (alpha_max != 0u && ++alpha_tests > alpha_max) {
-+                q.commit_triangle_intersection();
-+                break;
-+            }
-+            const uint prim = q.get_candidate_primitive_id();
-+            const float2 b = q.get_candidate_triangle_barycentric_coord();
-+            device const uint* c = recs[inst].uvs + prim * 4;
-+            const float2 uv = float2(as_type<half2>(c[0])) * (1.0f - b.x - b.y) +
-+                              float2(as_type<half2>(c[1])) * b.x + float2(as_type<half2>(c[2])) * b.y;
-+            const float4 v = texs[recs[inst].tex].t.sample(alpha_sampler, uv, level(0));
-+            solid = v[(recs[inst].flags >> 1) & 3u] >= 0.5f;
-+        }
-+        if (solid) q.commit_triangle_intersection();
-+    }
-+    return q.get_committed_intersection_type() != intersection_type::none ? int(q.get_committed_instance_id()) : -1;
-+}
-+
-+struct PickParams {
-+    uint on;     // record this frame
-+    uint x, y;   // the pixel (the shadow pass's grid)
-+    uint pad;
-+};
-+
  // The moon through windows (BB_RT_MOON_OWN): the nearest hit along the ray. A window (an instance
  // flagged 32, found glowing by itself on screen) lets the moon in: 1. Anything else blocks it: 0.
  // No hit at all is the game's own map (fallback): the scene lacks what the camera has not seen (a
-@@ -568,7 +774,12 @@ static float3 to_scene_dir(const constant float4* m, float3 d) {
+@@ -568,7 +679,12 @@ static float3 to_scene_dir(const constant float4* m, float3 d) {
      float window_beyond; // BB_RT_WINDOW_BEYOND: its rays go on this far past the glass (m)
      float moon_reach_out; // BB_RT_MOON_REACH_OUT: outdoors the moon's rays this long (m)
      float sky_out_max;  // baked sky light up to this is the open sky's (outdoors); above, lamps
@@ -907,7 +680,7 @@ index d941071..ea8544e 100644
  };
  
  // A window projector (BB_RT_WINDOW_LIGHT), world space: the moon through one window. Light exists
-@@ -602,6 +813,7 @@ static float3 view_point(constant LightParams& L, float3 x) {
+@@ -602,6 +718,7 @@ static float3 view_point(constant LightParams& L, float3 x) {
      float4 spec;  // the game's specular colour (rgb) and power (w)
      float4 phys;  // x: s² of the inverse-square falloff (0: the game's falloff), y: its core²,
                    // z: 1/R² of the game's range, w: the source's radius (soft shadows)
@@ -915,7 +688,7 @@ index d941071..ea8544e 100644
  };
  
  // The light's kind (BB_RT_MOTIVATED), in the fraction of col.w (its model stays the integer part):
-@@ -662,6 +874,18 @@ static float3 light_weight(device const GpuLight& l, float3 p, float3 n, thread
+@@ -662,6 +779,18 @@ static float3 light_weight(device const GpuLight& l, float3 p, float3 n, thread
      return max(l.col.rgb, 0.0f) * (f * ndl);
  }
  
@@ -934,142 +707,30 @@ index d941071..ea8544e 100644
  // Per 16x16 tile: the lights whose sphere meets the box of the tile's depth range.
  kernel void rt_lcull(depth2d<float, access::read> depth [[texture(0)]],
                       device const GpuLight* lights [[buffer(0)]],
-@@ -748,8 +972,16 @@ kernel void rt_shadow(depth2d<float, access::read> depth [[texture(0)]],
-                       texture2d<float, access::read> gextra [[texture(7)]],
-                       device const WindowLight* wins [[buffer(11)]],
-                       texture2d<float, access::write> moonlit [[texture(8)]],
-+                      device float* pickrec [[buffer(12)]],
-+                      constant PickParams& PK [[buffer(13)]],
-                       uint2 gid [[thread_position_in_grid]]) {
-     if (gid.x >= ratio.get_width() || gid.y >= ratio.get_height()) return;
-+    // BB_RT_PICK: this frame's record of the pixel at the screen's centre (see PickLog).
-+    const bool picking = kPick && PK.on != 0u && gid.x == PK.x && gid.y == PK.y;
-+    // ... and per light (index < 256) over the whole frame: pixels it reaches, traced, blocked,
-+    // left untraced (under the minimum share or past the ray limit: counted lit).
-+    device atomic_uint* lcount = reinterpret_cast<device atomic_uint*>(pickrec + 256);
-+    device atomic_uint* icount = reinterpret_cast<device atomic_uint*>(pickrec + 256 + 1024);
-     const uint2 full = min(gid * L.scale + L.scale / 2, uint2(P.size) - 1);
-     const float d = depth.read(full);
-     if (d >= 1.0f) {
-@@ -776,6 +1008,23 @@ kernel void rt_shadow(depth2d<float, access::read> depth [[texture(0)]],
-     }
-     const uint t = (full.y / TileSize) * L.tiles_x + full.x / TileSize;
-     const uint count = tiles[t * TileWords];
-+    if (picking) {
-+        pickrec[0] = 1.0f;
-+        pickrec[1] = float(L.frame);
-+        pickrec[2] = p.x;
-+        pickrec[3] = p.y;
-+        pickrec[4] = p.z;
-+        pickrec[5] = n.x;
-+        pickrec[6] = n.y;
-+        pickrec[7] = n.z;
-+        pickrec[8] = float(count);
-+        pickrec[9] = 0.0f;
-+        pickrec[10] = d;
-+        pickrec[14] = float(gid.x);
-+        pickrec[15] = float(gid.y);
-+        pickrec[250] = float(L.has_gnormal);
-+        pickrec[11] = pickrec[12] = pickrec[13] = 0.0f;
-+    }
-     if (L.pad0 >= 0.0f && gid.x == uint(L.pad0) && gid.y == uint(L.pad2)) {
-         // BB_RT_PROBE_PX: this pixel's tile lights (index, d²/R², N.L, weight, colour, range).
-         const uint m = min(count, 120u);
-@@ -814,6 +1063,7 @@ kernel void rt_shadow(depth2d<float, access::read> depth [[texture(0)]],
-         float dist;
-         const float y = dot(light_weight(lights[i], p, n, dir, dist), luma);
-         if (!(y > 0.0f)) continue;
-+        if (kPick && PK.on != 0u && i < 256u) atomic_fetch_add_explicit(&lcount[i * 4], 1u, memory_order_relaxed); // reaches
-         // Ours: the visible share of the real sources alone (the hunter's light is unshadowed and
-         // the fills are out, both in the composite).
-         if (L.direct != 0 && light_class(lights[i]) != 0u) continue;
-@@ -832,19 +1082,36 @@ kernel void rt_shadow(depth2d<float, access::read> depth [[texture(0)]],
-             if (++picked == max_rays) weakest = weakest_of(pick_y, picked);
-         } else if (y > pick_y[weakest]) {
-             lit += pick_y[weakest]; // the weaker light goes untraced: counted lit
-+            if (kPick && PK.on != 0u && pick[weakest] < 256u) atomic_fetch_add_explicit(&lcount[pick[weakest] * 4 + 3], 1u, memory_order_relaxed);
-             pick[weakest] = i;
-             pick_y[weakest] = y;
-             weakest = weakest_of(pick_y, picked);
-         } else {
-             lit += y;
-+            if (kPick && PK.on != 0u && i < 256u) atomic_fetch_add_explicit(&lcount[i * 4 + 3], 1u, memory_order_relaxed);
-         }
-     }
-     float r = 1.0f;
-     if (sum > 0.0f) {
+@@ -844,7 +973,7 @@ kernel void rt_shadow(depth2d<float, access::read> depth [[texture(0)]],
          const float3 o = p + n * (L.bias + 0.002f * p.z);
          for (uint k = 0; k < picked; ++k) {
-+            device float* pk = picking && k < 8u ? pickrec + 16 + k * 28 : nullptr;
-+            if (pk) {
-+                device const GpuLight& gl = lights[pick[k]];
-+                pk[0] = float(pick[k]);
-+                pk[1] = pick_y[k];
-+                pk[2] = 0.0f;
-+                for (uint c = 0; c < 3; ++c) {
-+                    pk[3 + c] = gl.pos_k[c];
-+                    pk[6 + c] = gl.col[c];
-+                }
-+                pk[9] = rsqrt(max(gl.pos_k.w, 1e-12f));
-+                pickrec[9] = float(k + 1);
-+            }
              if (pick_y[k] < L.min_share * sum) {
-                 lit += pick_y[k];
-+                if (pk) pk[2] = 1.0f; // under BB_RT_SHADOW_MIN_SHARE: untraced, counted lit
-+                if (kPick && PK.on != 0u && pick[k] < 256u) atomic_fetch_add_explicit(&lcount[pick[k] * 4 + 3], 1u, memory_order_relaxed);
+-                lit += pick_y[k];
++                lit += pick_y[k]; // under BB_RT_SHADOW_MIN_SHARE: untraced, counted lit
                  continue;
              }
              // Soft shadows: a random point on the light's sphere.
-@@ -866,12 +1133,47 @@ kernel void rt_shadow(depth2d<float, access::read> depth [[texture(0)]],
+@@ -866,7 +995,12 @@ kernel void rt_shadow(depth2d<float, access::read> depth [[texture(0)]],
              const float rg = lights[pick[k]].phys.z > 0.0f ? rsqrt(lights[pick[k]].phys.z) : range;
              const float clear = L.direct != 0 ? max(L.clear, min(L.dl_clear * rg, L.dl_clear_max)) : L.clear;
              q.max_distance = len - clear;
 -            const bool blocked = q.max_distance > 0.0f && blocked_ray(q, accel, recs, texs, L.alpha_max);
 +            bool blocked;
-+            if (kPick && pk) {
-+                pk[10] = q.origin.x;
-+                pk[11] = q.origin.y;
-+                pk[12] = q.origin.z;
-+                pk[13] = q.direction.x;
-+                pk[14] = q.direction.y;
-+                pk[15] = q.direction.z;
-+                pk[16] = q.max_distance;
-+                pk[17] = clear;
-+                pk[18] = size;
-+                if (q.max_distance > 0.0f) {
-+                    blocked = pick_ray(q, accel, recs, texs, L.alpha_max, pk + 19);
-+                } else {
-+                    blocked = false;
-+                    for (uint c = 19; c < 28; ++c) pk[c] = -2.0f;
-+                }
-+            } else if (kPick && PK.on != 0u) {
-+                // ... and per blocking instance (index < 4096): rays it blocked this frame.
-+                const int bi = q.max_distance > 0.0f ? blocked_inst(q, accel, recs, texs, L.alpha_max) : -1;
-+                blocked = bi >= 0;
-+                if (bi >= 0 && bi < 4096) atomic_fetch_add_explicit(&icount[bi], 1u, memory_order_relaxed);
-+            } else if (L.leaf_keep > 0.0f) {
++            if (L.leaf_keep > 0.0f) {
 +                blocked = q.max_distance > 0.0f && blocked_leaf(q, accel, recs, texs, L.alpha_max, L.leaf_keep, seed);
 +            } else {
 +                blocked = q.max_distance > 0.0f && blocked_ray(q, accel, recs, texs, L.alpha_max);
 +            }
              if (!blocked) lit += pick_y[k];
-+            if (kPick && PK.on != 0u && pick[k] < 256u) {
-+                atomic_fetch_add_explicit(&lcount[pick[k] * 4 + 1], 1u, memory_order_relaxed); // traced
-+                if (blocked) atomic_fetch_add_explicit(&lcount[pick[k] * 4 + 2], 1u, memory_order_relaxed);
-+            }
              atomic_fetch_add_explicit(&counts[1], 1u, memory_order_relaxed);
              if (blocked) atomic_fetch_add_explicit(&counts[2], 1u, memory_order_relaxed);
-         }
-         r = clamp(lit / sum, 0.0f, 1.0f);
-+        if (picking) {
-+            pickrec[11] = sum;
-+            pickrec[12] = lit;
-+            pickrec[13] = r;
-+        }
-         if (L.pad0 >= 0.0f && gid.x == uint(L.pad0) && gid.y == uint(L.pad2)) {
-             probe[4] = r;
-             probe[5] = sum;
-@@ -938,7 +1240,12 @@ kernel void rt_shadow(depth2d<float, access::read> depth [[texture(0)]],
+@@ -938,7 +1072,12 @@ kernel void rt_shadow(depth2d<float, access::read> depth [[texture(0)]],
                      const float3 t1 = normalize(abs(dv.z) < 0.999f ? cross(dv, float3(0, 0, 1))
                                                                     : cross(dv, float3(1, 0, 0)));
                      const float3 t2 = cross(dv, t1);
@@ -1083,7 +744,7 @@ index d941071..ea8544e 100644
                      const float rad = tan(L.moon_angle) * sqrt(u1);
                      dv = normalize(dv + (t1 * cos(6.2831853f * u2) + t2 * sin(6.2831853f * u2)) * rad);
                      ray q;
-@@ -971,6 +1278,10 @@ kernel void rt_shadow(depth2d<float, access::read> depth [[texture(0)]],
+@@ -971,6 +1110,10 @@ kernel void rt_shadow(depth2d<float, access::read> depth [[texture(0)]],
                          // Unshadowed: the composite multiplies it by the visibility averaged in the ratio's .a.
                          const float3 v0 = normalize(view_dir(L, dw));
                          own.rgb = float3(sets[b + 16], sets[b + 17], sets[b + 18]) * (saturate(dot(n, v0)) * L.moon_own_gain);
@@ -1094,23 +755,7 @@ index d941071..ea8544e 100644
                      } else {
                          blocked = blocked_ray(q, accel, recs, texs);
                      }
-@@ -1037,10 +1348,23 @@ kernel void rt_shadow(depth2d<float, access::read> depth [[texture(0)]],
-             }
-         }
-     }
-+    // BB_RT_PICK search (PK.on 2): a pixel whose light shadow flipped since the last frame on the
-+    // same surface (depth within 0.05 %, so not an edge the camera's jitter moves across), over
-+    // 4.5 m away (not the hunter), with local light; the first one found goes into pickrec[248] as
-+    // y * 65536 + x + 1.
-+    if (kPick && PK.on == 2u && sum > 0.0f && p.z > 4.5f) {
-+        const float4 h = history.read(gid);
-+        if (abs(h.g - p.z) < 0.0005f * p.z && abs(h.r - r) > 0.5f) {
-+            device atomic_uint* found = reinterpret_cast<device atomic_uint*>(pickrec + 248);
-+            uint expected = 0u;
-+            atomic_compare_exchange_weak_explicit(found, &expected, gid.y * 65536u + gid.x + 1u,
-+                                                  memory_order_relaxed, memory_order_relaxed);
-+        }
-+    }
+@@ -1040,7 +1183,7 @@ kernel void rt_shadow(depth2d<float, access::read> depth [[texture(0)]],
      // Temporal accumulation: the last frame's share at this point (camera reprojection, the
      // depth must agree).
      float frames = 1.0f;
@@ -1119,7 +764,7 @@ index d941071..ea8544e 100644
          const float4 q4 = float4(p, 1.0f);
          const float3 w = float3(dot(L.inv_view[0], q4), dot(L.inv_view[1], q4), dot(L.inv_view[2], q4));
          const float4 w4 = float4(w, 1.0f);
-@@ -1113,6 +1437,61 @@ kernel void rt_shadow(depth2d<float, access::read> depth [[texture(0)]],
+@@ -1113,6 +1256,61 @@ kernel void rt_shadow(depth2d<float, access::read> depth [[texture(0)]],
      }
  }
  
@@ -1181,7 +826,7 @@ index d941071..ea8544e 100644
  // The light pass's targets, read and written in place (programmable blending): what the lights
  // added since BeginLights, scaled by the visible share.
  struct CompOut {
-@@ -1373,6 +1752,59 @@ fragment CompOut rt_lcomp_fs(float4 pos [[position]], float4 c0 [[color(0)]], fl
+@@ -1373,6 +1571,59 @@ fragment CompOut rt_lcomp_fs(float4 pos [[position]], float4 c0 [[color(0)]], fl
              local1 = (rs * r + hs * L.pad3 + os) * fres * L.dl_spec;
          }
      }
@@ -1241,7 +886,7 @@ index d941071..ea8544e 100644
      if (L.direct != 0 && L.has_gnormal > 1u && px.x % 4 == 0 && px.y % 4 == 0) {
          // BB_RT_COMPARE: per cell of an 8x6 grid, the game's local light (every light, unshadowed)
          // and ours (diffuse + specular, luma x 1000), and the moon's.
-@@ -1397,7 +1829,7 @@ fragment CompOut rt_lcomp_fs(float4 pos [[position]], float4 c0 [[color(0)]], fl
+@@ -1397,7 +1648,7 @@ fragment CompOut rt_lcomp_fs(float4 pos [[position]], float4 c0 [[color(0)]], fl
      const float spec_moon = ours ? own.a * vis_own + fill_own : moon;
      // Window projectors' light comes shadowed already (.a < 0).
      const float3 own_dif = ours ? own.rgb * vis_own : (L.window_count != 0 ? own.rgb : float3(0.0f));
@@ -1250,7 +895,7 @@ index d941071..ea8544e 100644
      o.c1 = float4(max(spec_ambient + (m1 - b1) * (spec_moon * L.moon_gain) + local1 * L.local_gain, 0.0f), c1.a);
      const int dbg = int(RF.w + 0.5f);
      if (dbg == 9) { // BB_RT_DEBUG=9: the ambient specular alone (reflections on glossy pixels)
-@@ -1407,7 +1839,7 @@ fragment CompOut rt_lcomp_fs(float4 pos [[position]], float4 c0 [[color(0)]], fl
+@@ -1407,7 +1658,7 @@ fragment CompOut rt_lcomp_fs(float4 pos [[position]], float4 c0 [[color(0)]], fl
          o.c0 = float4(max((m0 - b0) * dif_moon + own_dif, 0.0f), c0.a);
          o.c1 = float4(max((m1 - b1) * moon, 0.0f), c1.a);
      } else if (dbg == 13) { // 13: the flat ambient alone (baked irradiance, IBL or RT reflections)
@@ -1259,7 +904,7 @@ index d941071..ea8544e 100644
          o.c1 = float4(max(spec_ambient, 0.0f), c1.a);
      } else if (dbg == 14) { // 14: the local lights alone
          o.c0 = float4(max(local0, 0.0f), c0.a);
-@@ -1709,6 +2141,8 @@ kernel void rt_gi(texture2d<float, access::read> scene [[texture(0)]],
+@@ -1709,6 +1960,8 @@ kernel void rt_gi(texture2d<float, access::read> scene [[texture(0)]],
      float strength;
      uint frame;
      float4 to_scene[3];  // this frame's view to the scene's (the TLAS is the last frame's)
@@ -1268,7 +913,7 @@ index d941071..ea8544e 100644
  };
  
  // The frame's HDR image and view depth (a), for the next frame's reflections.
-@@ -1777,13 +2211,23 @@ kernel void rt_reflect(depth2d<float, access::read> depth [[texture(0)]],
+@@ -1777,13 +2030,23 @@ kernel void rt_reflect(depth2d<float, access::read> depth [[texture(0)]],
      q.direction = to_scene_dir(R.to_scene, dir);
      q.min_distance = 0.0f;
      q.max_distance = 1000.0f;
@@ -1298,7 +943,7 @@ index d941071..ea8544e 100644
          const float3 h = o + dir * hit.distance;
          bool got = false;
          if (R.has_prev != 0) {
-@@ -1811,7 +2255,7 @@ kernel void rt_reflect(depth2d<float, access::read> depth [[texture(0)]],
+@@ -1811,7 +2074,7 @@ kernel void rt_reflect(depth2d<float, access::read> depth [[texture(0)]],
                  const uint id = uint(int(255.0f * set_ids.read(full).a));
                  if (id < G.sets_count) set = int(id);
              }
@@ -1307,7 +952,7 @@ index d941071..ea8544e 100644
                               accel, recs, texs, lights, G, sets, set, seed);
          }
      } else {
-@@ -1881,7 +2325,8 @@ kernel void rt_reflect(depth2d<float, access::read> depth [[texture(0)]],
+@@ -1881,7 +2144,8 @@ kernel void rt_reflect(depth2d<float, access::read> depth [[texture(0)]],
      uint moon_haze_steps;
      float moon_haze_sky;  // baked sky light (target 4) of an indoor surface, at most (BB_RT_SKY_LUM)
      float moon_haze_open; // the moon's way out to the open sky within this (m): an arch, not a hall's middle
@@ -1317,7 +962,7 @@ index d941071..ea8544e 100644
  };
  
  // 1/r² of a light's haze sphere: its game range x lamp_r, at most lamp_r_max m.
-@@ -1944,7 +2389,19 @@ kernel void rt_fogshafts(depth2d<float, access::read> depth [[texture(0)]],
+@@ -1944,7 +2208,19 @@ kernel void rt_fogshafts(depth2d<float, access::read> depth [[texture(0)]],
      const float3 surf = view_pos(int2(full), d < 1.0f ? d : 0.9999f, P);
      const float3 dir = normalize(surf);
      const float len = d < 1.0f ? min(length(surf), F.max_dist) : F.max_dist;
@@ -1338,7 +983,7 @@ index d941071..ea8544e 100644
      float lit = 1.0f;
      if (set < F.fog_count && set < F.moon_count) {
          const float4 f2 = fog[set * 6 + 2]; // x amount, y start, z falloff
-@@ -1957,8 +2414,15 @@ kernel void rt_fogshafts(depth2d<float, access::read> depth [[texture(0)]],
+@@ -1957,8 +2233,15 @@ kernel void rt_fogshafts(depth2d<float, access::read> depth [[texture(0)]],
          const float3 dw = moon_world(float3(moon[b], moon[b + 1], moon[b + 2]), P.moon_sin_min, P.moon_azim);
          if (f2.x > 0.0f && dot(dw, dw) > 1e-8f && len > f2.y) {
              const float3 dv = normalize(float3(dot(F.view[0].xyz, dw), dot(F.view[1].xyz, dw), dot(F.view[2].xyz, dw)));
@@ -1355,7 +1000,7 @@ index d941071..ea8544e 100644
              const float t0 = max(f2.y, 0.5f);
              float acc = 0.0f, wsum = 0.0f;
              for (uint i = 0; i < F.steps; ++i) {
-@@ -2222,10 +2686,35 @@ kernel void rt_fogshafts(depth2d<float, access::read> depth [[texture(0)]],
+@@ -2222,10 +2505,35 @@ kernel void rt_fogshafts(depth2d<float, access::read> depth [[texture(0)]],
              const float2 uv = ndc * 0.5f + 0.5f + F.prev_jitter / F.prev_size;
              const int2 hp = int2(floor(uv * float2(hist.get_width(), hist.get_height())));
              if (all(hp >= int2(0)) && hp.x < int(hist.get_width()) && hp.y < int(hist.get_height())) {
@@ -1395,7 +1040,7 @@ index d941071..ea8544e 100644
                      if (all(isfinite(hs))) scat = mix(hs, scat, 0.1f);
                  }
              }
-@@ -2237,6 +2726,47 @@ kernel void rt_fogshafts(depth2d<float, access::read> depth [[texture(0)]],
+@@ -2237,6 +2545,47 @@ kernel void rt_fogshafts(depth2d<float, access::read> depth [[texture(0)]],
  
  // The distance fog the game blended in (its own formula and colour), with its moonlit share
  // scaled by the visibility along the ray: scene += (1 - b) a F1 ((1 - k) + k lit - 1).
@@ -1443,7 +1088,7 @@ index d941071..ea8544e 100644
  kernel void rt_fogapply(texture2d<float, access::read_write> scene [[texture(0)]],
                          depth2d<float, access::read> depth [[texture(1)]],
                          texture2d<float, access::read> shafts [[texture(2)]],
-@@ -2598,12 +3128,15 @@ kernel void rt_dnprep(depth2d<float, access::read> depth [[texture(0)]],
+@@ -2598,12 +2947,15 @@ kernel void rt_dnprep(depth2d<float, access::read> depth [[texture(0)]],
      float moon_key;
      uint32_t window_count;
      float window_tint, window_beyond;
@@ -1461,7 +1106,7 @@ index d941071..ea8544e 100644
  
  struct GpuLight {
      float pos_k[4];
-@@ -2611,8 +3144,9 @@ kernel void rt_dnprep(depth2d<float, access::read> depth [[texture(0)]],
+@@ -2611,8 +2963,9 @@ kernel void rt_dnprep(depth2d<float, access::read> depth [[texture(0)]],
      float m[16];
      float spec[4];
      float phys[4];
@@ -1472,7 +1117,7 @@ index d941071..ea8544e 100644
  
  constexpr uint32_t TileSize = 16, TileWords = 512;
  
-@@ -2644,8 +3178,9 @@ kernel void rt_dnprep(depth2d<float, access::read> depth [[texture(0)]],
+@@ -2644,8 +2997,9 @@ kernel void rt_dnprep(depth2d<float, access::read> depth [[texture(0)]],
      float min_gloss, bias, strength;
      uint32_t frame;
      float to_scene[12];
@@ -1483,7 +1128,7 @@ index d941071..ea8544e 100644
  
  struct DnParams {
      float view[12];
-@@ -2677,7 +3212,9 @@ kernel void rt_dnprep(depth2d<float, access::read> depth [[texture(0)]],
+@@ -2677,7 +3031,9 @@ kernel void rt_dnprep(depth2d<float, access::read> depth [[texture(0)]],
      uint32_t window_steps;
      float moon_haze, moon_haze_g, moon_haze_dist;
      uint32_t moon_haze_steps;
@@ -1494,7 +1139,7 @@ index d941071..ea8544e 100644
  };
  static_assert(sizeof(FogParams) == 304);
  
-@@ -2712,9 +3249,27 @@ int EnvInt(const char* name, int fallback) {
+@@ -2712,9 +3068,26 @@ int EnvInt(const char* name, int fallback) {
  }
  
  constexpr uint32_t Pad = 1u << 20;      // view positions before slot 0: negative slot biases
@@ -1513,7 +1158,6 @@ index d941071..ea8544e 100644
 +// (8-11), fog, post (12-15), reflections (16-17). A sample buffer holds at most 4096 samples.
 +constexpr uint32_t SamplesPerFrame = 18;
 +constexpr uint32_t SampleFrames = 128;
-+constexpr uint32_t PickSlot = 256 + 256 * 4 + 4096; // BB_RT_PICK: words per ring slot (pixel record, per-light counts, per-instance blocks)
 +
 +/// BB_RT_FLAME_FX: a flame light's brightness factor and world offset (m) this frame.
 +struct FlameFxState {
@@ -1525,7 +1169,7 @@ index d941071..ea8544e 100644
  
  struct State {
      std::mutex mutex;
-@@ -2727,6 +3282,51 @@ int EnvInt(const char* name, int fallback) {
+@@ -2727,6 +3100,40 @@ int EnvInt(const char* name, int fallback) {
      id<MTLBuffer> ncount;         ///< BB_RT_DEBUG=26 counters, then BB_RT_COMPARE's grid
      int compare = 0;
      id<MTLComputePipelineState> p_lcull, p_shadow, p_sdebug, p_ldebug, p_skymean;
@@ -1537,7 +1181,6 @@ index d941071..ea8544e 100644
 +    std::unordered_map<uint64_t, id<MTLRenderPipelineState>> p_halo; ///< by the target's pixel format
 +    struct GlowLamp {
 +        float world[3]{}, color[3]{};
-+        float last[3]{}; ///< the last capture's colour (BB_RT_GLOW_LOG)
 +        uint32_t seen = 0, hits = 0;
 +        float drift = 0.0f; ///< running mean distance of a capture from the average (m)
 +    };
@@ -1550,16 +1193,6 @@ index d941071..ea8544e 100644
 +    uint64_t stat_halos = 0, stat_halo_spots = 0, stat_halo_runs = 0, stat_halos_drawn = 0, stat_halo_lights = 0;
 +    float halo_strength = 0.005f, halo_radius = 0.12f, halo_core = 0.1f, halo_match = 2.0f;
 +    uint32_t glow_keep = 1800, glow_min_hits = 30;
-+    bool glow_log = false; ///< BB_RT_GLOW_LOG: each steady glow spot near the camera, every 30 frames
-+    // Diagnostics: this frame's light runs (size, lights, moon, what ended it, why it stopped early)
-+    // and the last frame each note was written (one per 30 frames).
-+    struct RunNote {
-+        uint32_t w = 0, h = 0, lights = 0, halos = 0;
-+        bool moon = false, local = false, done = false, camera = true;
-+        uint64_t end_ps = 0;
-+        std::string end, exit;
-+    };
-+    std::vector<RunNote> runs;
 +    std::map<std::string, uint32_t> note_last;
 +    uint32_t direct_keep_off = 1800; ///< BB_RT_DIRECT_KEEP_OFF: a fixed flame kept this many frames after its last draw
 +    bool glow_on = true;          ///< BB_RT_GLOW: glow lamps (lights for the lamp glass with no game light)
@@ -1577,7 +1210,7 @@ index d941071..ea8544e 100644
      id<MTLBuffer> sky_acc;
      float sky_gain = 1.0f;
      id<MTLFunction> f_lcomp_vs, f_lcomp_fs;
-@@ -2774,7 +3374,8 @@ int EnvInt(const char* name, int fallback) {
+@@ -2774,7 +3181,8 @@ int EnvInt(const char* name, int fallback) {
      int fit_flip = -1;
      uint64_t stat_lights = 0, stat_segments = 0, stat_rejected = 0, stat_light_draws = 0,
               stat_light_frames = 0, stat_fit_failed = 0;
@@ -1587,7 +1220,7 @@ index d941071..ea8544e 100644
      id<MTLBuffer> shadow_counts; ///< per ring slot: lit pixels, rays, blocked, ratio < 0.5, < 0.9, tile lights
      uint64_t shadow_sum[6]{};
      uint64_t gpu_light_frames = 0;
-@@ -2790,10 +3391,21 @@ int EnvInt(const char* name, int fallback) {
+@@ -2790,10 +3198,21 @@ int EnvInt(const char* name, int fallback) {
          id<MTLAccelerationStructure> blas; ///< static: built once in the view space of `built_frame`
          float inv_view[12]{};              ///< that frame's view to world
          uint32_t triangles = 0, built_frame = 0, used_frame = 0;
@@ -1609,7 +1242,7 @@ index d941071..ea8544e 100644
          id<MTLBuffer> uvs;         ///< alpha tested: the UVs of each triangle corner (half2)
          uint32_t uv_tris = 0;
          // Kept in view (BB_RT_KEEP): the static instance's last state, and the frames it was drawn.
-@@ -2803,13 +3415,31 @@ int EnvInt(const char* name, int fallback) {
+@@ -2803,13 +3222,31 @@ int EnvInt(const char* name, int fallback) {
          id<MTLTexture> inst_tex, inst_albedo;
      };
      std::unordered_map<uint64_t, Entry> cache;
@@ -1642,7 +1275,7 @@ index d941071..ea8544e 100644
      uint32_t lights_frame = ~0u;  ///< the frame the light buffer's debug range belongs to
      int gi_hits = 1;              ///< BB_RT_GI_HITS: shade GI hits off screen
      int gi_scale = 2;             ///< BB_RT_GI_SCALE: the GI's pixels per side
-@@ -2821,7 +3451,8 @@ int EnvInt(const char* name, int fallback) {
+@@ -2821,7 +3258,8 @@ int EnvInt(const char* name, int fallback) {
      id<MTLTexture> refls[2];
      bool refl_history = false;
      int reflections = 1;
@@ -1652,7 +1285,7 @@ index d941071..ea8544e 100644
      uint64_t stat_refl_frames = 0;
      id<MTLComputePipelineState> p_fogshafts, p_fogapply;
      id<MTLBuffer> fog_buf;          ///< this frame's fog sets (the light composite's buffer 0)
-@@ -2829,7 +3460,7 @@ int EnvInt(const char* name, int fallback) {
+@@ -2829,7 +3267,7 @@ int EnvInt(const char* name, int fallback) {
      id<MTLTexture> fogs[2];
      id<MTLTexture> fogl[2];         ///< the lamp haze (RGBA16F, fog resolution)
      float lamp_density = 0.0f, lamp_g = 0.2f;
@@ -1661,7 +1294,7 @@ index d941071..ea8544e 100644
      float lamp_max_r = 25.0f;
      int lamp_warm = 1;
      float lamp_r = 1.0f; ///< BB_RT_FOG_LAMP_R: the haze's sphere, this share of a light's game range
-@@ -2841,6 +3472,78 @@ int EnvInt(const char* name, int fallback) {
+@@ -2841,6 +3279,78 @@ int EnvInt(const char* name, int fallback) {
      float fill_rb = 3.25f; ///< BB_RT_FILL_RB: warm lights of 8 m and up with red under this x blue are fills
      int window_spots = 1; ///< BB_RT_WINDOW_SPOTS: cool spots up to BB_RT_WINDOW_SPOT_R are moonlight through windows
      float window_spot_r = 50.0f;
@@ -1740,7 +1373,7 @@ index d941071..ea8544e 100644
      // BB_RT_MOTIVATED: only real sources light the scene (fills removed, the hunter's own a share).
      int motivated = 1;
      float player_light = 0.15f;
-@@ -2914,8 +3617,8 @@ int EnvInt(const char* name, int fallback) {
+@@ -2914,8 +3424,8 @@ int EnvInt(const char* name, int fallback) {
      float window_haze = 0.0f; ///< BB_RT_WINDOW_HAZE: the beams' air (1/m)
      float moon_haze = 0.0f, moon_haze_g = 0.5f, moon_haze_dist = 40.0f; ///< BB_RT_MOON_HAZE, _G, _DIST
      float moon_haze_open = 8.0f; ///< BB_RT_MOON_HAZE_OPEN (m)
@@ -1751,7 +1384,7 @@ index d941071..ea8544e 100644
      uint64_t stat_window_flagged = 0, stat_window_pixels = 0;
      std::unordered_map<uint64_t, WindowInfo> windows; ///< each window's inventory, by its draw's identity
      uint32_t window_next_id = 1;
-@@ -2951,10 +3654,11 @@ int EnvInt(const char* name, int fallback) {
+@@ -2951,10 +3461,11 @@ int EnvInt(const char* name, int fallback) {
      int shot_session = 0;
      bool fog_history = false;
      float fog_prev_view[12]{}, fog_prev_proj[4]{}, fog_prev_jitter[2]{}, fog_prev_size[2]{};
@@ -1764,7 +1397,7 @@ index d941071..ea8544e 100644
      uint64_t stat_fog_frames = 0;
      // Auto exposure (BB_RT_AUTO_EXPOSURE): the tone map's exposure follows the scene's brightness.
      id<MTLComputePipelineState> p_lummeter;
-@@ -2992,6 +3696,7 @@ int EnvInt(const char* name, int fallback) {
+@@ -2992,6 +3503,7 @@ int EnvInt(const char* name, int fallback) {
      int evict_frames = 300;      ///< BB_RT_EVICT: entries unused this long are dropped
      int keep_frames = 600;       ///< BB_RT_KEEP: static entries out of view stay in the scene this long
      int keep_uses = 8;           ///< BB_RT_KEEP_USES: ... once drawn in this many frames (not a moving prop)
@@ -1772,7 +1405,7 @@ index d941071..ea8544e 100644
      uint64_t stat_kept = 0;      ///< instances kept out of view, since the stats line
      uint64_t stat_built = 0, stat_built_tris = 0, stat_dynamic = 0, stat_refreshed = 0,
               stat_instances = 0, stat_misses = 0, stat_skinned = 0, stat_repeated = 0,
-@@ -3011,12 +3716,61 @@ int EnvInt(const char* name, int fallback) {
+@@ -3011,12 +3523,43 @@ int EnvInt(const char* name, int fallback) {
      id<MTLCounterSampleBuffer> samples;
      double tick_ns = 1.0;
      // Statistics (printed every 300 frames).
@@ -1805,25 +1438,7 @@ index d941071..ea8544e 100644
 +    double gpu_last[9]{};
 +    // Animated models' full builds by reason (see BuildScene), and those never built before.
 +    uint64_t stat_dyn_full[5]{}, stat_dyn_first = 0;
-+    // BB_RT_PICK=<seconds after the level's first frame>: from then, BB_RT_PICK_FRAMES frames (240) of
-+    // the light shadow rays at the screen's centre, one line a frame (PickLog).
 +    bool shadow_gnormal = true; ///< BB_RT_SHADOW_GNORMAL
-+    float pick_at = 0.0f;
-+    int pick_frames = 240, pick_logged = 0;
-+    int pick_x = -1, pick_y = -1; ///< the pixel found blinking (the shadow grid), -1: still searching
-+    id<MTLBuffer> pick_buf; ///< Ring slots of PickSlot words: rt_shadow's pixel record (256), then 4 counts per light (256 lights)
-+    struct PickLight {
-+        float w[3], col[3], range, lamp;
-+        uint32_t kind;
-+    };
-+    std::vector<PickLight> pick_lights[Ring]; ///< each ring slot's lights (world position, colour, game range, lamp scale)
-+    std::unordered_map<uint64_t, uint32_t> pick_prev_blocks; ///< blocked rays per instance key, the last frame logged
-+    struct PickInst {
-+        uint64_t key = 0, ps = 0;
-+        uint32_t mask = 0, kind = 0, built = 0;
-+        bool alpha = false, uvs = false;
-+    };
-+    std::vector<PickInst> pick_inst[Ring]; ///< the TLAS instances of each ring slot's frame
 +    // The BLAS cache rules of bloodborne-pc-path-tracing (rt_blas_cache.h, "BLAS cache" and
 +    // "Hitches" in its PATH_TRACING.md): the occurrence in the key, the refit stagger, the rebuild
 +    // budget and a memory cap.
@@ -1836,7 +1451,7 @@ index d941071..ea8544e 100644
  };
  
  State& St() {
-@@ -3024,16 +3778,52 @@ int EnvInt(const char* name, int fallback) {
+@@ -3024,16 +3567,52 @@ int EnvInt(const char* name, int fallback) {
      return s;
  }
  
@@ -1891,7 +1506,7 @@ index d941071..ea8544e 100644
                      error ? error.localizedDescription.UTF8String : "unknown");
      }
      return p;
-@@ -3075,7 +3865,7 @@ bool Ready(void* device_handle) {
+@@ -3075,7 +3654,7 @@ bool Ready(void* device_handle) {
      @autoreleasepool {
          s.device = (__bridge id<MTLDevice>)device_handle;
          if (!s.device || !s.device.supportsRaytracing) {
@@ -1900,7 +1515,7 @@ index d941071..ea8544e 100644
              return false;
          }
          NSError* error = nil;
-@@ -3084,7 +3874,7 @@ bool Ready(void* device_handle) {
+@@ -3084,7 +3663,7 @@ bool Ready(void* device_handle) {
          options.mathMode = MTLMathModeSafe;
          id<MTLLibrary> lib = [s.device newLibraryWithSource:@(kSource) options:options error:&error];
          if (!lib) {
@@ -1909,32 +1524,20 @@ index d941071..ea8544e 100644
                          error ? error.localizedDescription.UTF8String : "unknown");
              return false;
          }
-@@ -3094,9 +3884,23 @@ bool Ready(void* device_handle) {
+@@ -3094,9 +3673,12 @@ bool Ready(void* device_handle) {
          s.p_gi = Pipeline(lib, @"rt_gi");
          s.p_apply = Pipeline(lib, @"rt_apply");
          s.p_check = Pipeline(lib, @"rt_check");
 +        Bury(s, s.check_counts);
          s.check_counts = [s.device newBufferWithLength:16 * Ring options:MTLResourceStorageModeShared];
          s.p_lcull = Pipeline(lib, @"rt_lcull");
--        s.p_shadow = Pipeline(lib, @"rt_shadow");
-+        {
-+            // BB_RT_PICK: the probe compiled in only when asked for (kPick, function constant 0).
-+            const bool pick = EnvFloat("BB_RT_PICK", 0.0f) > 0.0f;
-+            MTLFunctionConstantValues* cv = [MTLFunctionConstantValues new];
-+            [cv setConstantValue:&pick type:MTLDataTypeBool atIndex:0];
-+            NSError* ferr = nil;
-+            id<MTLFunction> fn = [lib newFunctionWithName:@"rt_shadow" constantValues:cv error:&ferr];
-+            if (fn) s.p_shadow = [s.device newComputePipelineStateWithFunction:fn error:&ferr];
-+            if (!s.p_shadow) {
-+                RtLog("Ray tracing: pipeline rt_shadow: %s\n", ferr ? ferr.localizedDescription.UTF8String : "unknown");
-+            }
-+        }
+         s.p_shadow = Pipeline(lib, @"rt_shadow");
 +        s.p_shadow_resolve = Pipeline(lib, @"rt_shadow_resolve");
 +        s.f_halo_fs = [lib newFunctionWithName:@"rt_halo_fs"];
          s.p_sdebug = Pipeline(lib, @"rt_sdebug");
          s.p_ldebug = Pipeline(lib, @"rt_ldebug");
          s.p_skymean = Pipeline(lib, @"rt_skymean");
-@@ -3109,7 +3913,10 @@ bool Ready(void* device_handle) {
+@@ -3109,7 +3691,10 @@ bool Ready(void* device_handle) {
          s.p_portals = Pipeline(lib, @"rt_portals");
          s.p_grade = Pipeline(lib, @"rt_grade");
          s.p_dnprep = Pipeline(lib, @"rt_dnprep");
@@ -1945,7 +1548,7 @@ index d941071..ea8544e 100644
          s.probe_buf = [s.device newBufferWithLength:8192 options:MTLResourceStorageModeShared];
          std::memset(s.probe_buf.contents, 0, 8192);
          s.f_lcomp_vs = [lib newFunctionWithName:@"rt_lcomp_vs"];
-@@ -3118,7 +3925,7 @@ bool Ready(void* device_handle) {
+@@ -3118,7 +3703,7 @@ bool Ready(void* device_handle) {
              !s.p_shadow || !s.p_sdebug || !s.p_ldebug || !s.p_skymean || !s.p_uvgather || !s.p_reflect ||
              !s.p_storescene || !s.p_fogshafts || !s.p_fogapply || !s.p_lummeter || !s.p_dnprep || !s.f_lcomp_vs ||
              !s.f_lcomp_fs) {
@@ -1954,17 +1557,11 @@ index d941071..ea8544e 100644
              return false;
          }
          // BB_RT_LOOK (1): the motivated-light look (bloodborne-pc-path-tracing's): the flat ambient
-@@ -3143,17 +3950,36 @@ bool Ready(void* device_handle) {
+@@ -3143,17 +3728,30 @@ bool Ready(void* device_handle) {
          s.debug_gain = EnvFloat("BB_RT_DEBUG_GAIN", 0.15f);
          s.blas_cache = EnvInt("BB_RT_BLAS_CACHE", 1);
          s.dyn_rebuild = std::max(1, EnvInt("BB_RT_DYN_REBUILD", 30));
 +        s.shadow_gnormal = EnvInt("BB_RT_SHADOW_GNORMAL", 1) != 0;
-+        s.pick_at = std::max(0.0f, EnvFloat("BB_RT_PICK", 0.0f));
-+        s.pick_frames = std::max(1, EnvInt("BB_RT_PICK_FRAMES", 240));
-+        // BB_RT_PICK_PX=x,y: record this pixel of the shadow grid (no search).
-+        if (const char* pp = std::getenv("BB_RT_PICK_PX"); pp && std::sscanf(pp, "%d,%d", &s.pick_x, &s.pick_y) != 2) {
-+            s.pick_x = s.pick_y = -1;
-+        }
 +        s.occ_key = EnvInt("BB_RT_OCCURRENCE_KEY", 1) != 0;
 +        s.refit_stagger = EnvInt("BB_RT_REFIT_STAGGER", 1) != 0;
 +        s.rebuild_budget = std::max(0, EnvInt("BB_RT_REBUILD_BUDGET", 1048576));
@@ -1991,7 +1588,7 @@ index d941071..ea8544e 100644
          s.evict_frames = std::max(s.evict_frames, s.keep_frames + 60);
          // The stored clip y runs against the depth's ndc y (rows down): the alignment check
          // (BB_RT_DEBUG=5) agreed on 94.6 % of the pixels flipped, 17.6 % as stored.
-@@ -3184,6 +4010,49 @@ bool Ready(void* device_handle) {
+@@ -3184,6 +3782,48 @@ bool Ready(void* device_handle) {
          s.shadow_rays = std::clamp(EnvInt("BB_RT_SHADOW_RAYS", 32), 1, 32);
          s.shadow_split = EnvInt("BB_RT_SHADOW_SPLIT", 0);
          s.shadow_history = std::clamp(EnvInt("BB_RT_SHADOW_HISTORY", 8), 1, 64);
@@ -2017,7 +1614,6 @@ index d941071..ea8544e 100644
 +        // game light; radius 5, strength 1.2 and a 1 m flame give a glow lamp about twice the power
 +        // of the game's own r 5.5 wall lamps.
 +        s.glow_on = EnvInt("BB_RT_GLOW", 1) != 0;
-+        s.glow_log = EnvInt("BB_RT_GLOW_LOG", 0) != 0;
 +        s.direct_keep_off = uint32_t(std::clamp(EnvInt("BB_RT_DIRECT_KEEP_OFF", 1800), 0, 1000000));
 +        s.glow_strength = std::clamp(EnvFloat("BB_RT_GLOW_STRENGTH", 1.2f), 0.0f, 4.0f);
 +        s.glow_radius = std::clamp(EnvFloat("BB_RT_GLOW_RADIUS", 5.0f), 0.1f, 20.0f);
@@ -2041,7 +1637,7 @@ index d941071..ea8544e 100644
          s.light_size_k = std::max(0.0f, EnvFloat("BB_RT_LIGHT_SIZE", 0.02f));
          s.light_size_min = std::max(0.0f, EnvFloat("BB_RT_LIGHT_SIZE_MIN", 0.03f));
          s.light_size_max = std::max(s.light_size_min, EnvFloat("BB_RT_LIGHT_SIZE_MAX", 0.4f));
-@@ -3193,11 +4062,14 @@ bool Ready(void* device_handle) {
+@@ -3193,11 +3833,14 @@ bool Ready(void* device_handle) {
          s.gi_scale = std::clamp(EnvInt("BB_RT_GI_SCALE", 2), 1, 4);
          s.reflections = EnvInt("BB_RT_REFLECT", look ? 1 : 0);
          s.fog_shafts = EnvInt("BB_RT_FOG", look ? 1 : 0);
@@ -2058,7 +1654,7 @@ index d941071..ea8544e 100644
          s.lamp_max_r = std::max(0.5f, EnvFloat("BB_RT_FOG_LAMP_MAX_R", 25.0f));
          s.lamp_warm = EnvInt("BB_RT_FOG_LAMP_WARM", 1);
          s.lamp_r = std::clamp(EnvFloat("BB_RT_FOG_LAMP_R", 1.0f), 0.1f, 3.0f);
-@@ -3212,6 +4084,43 @@ bool Ready(void* device_handle) {
+@@ -3212,6 +3855,43 @@ bool Ready(void* device_handle) {
          s.window_spot_r = std::max(1.0f, EnvFloat("BB_RT_WINDOW_SPOT_R", 50.0f));
          s.flame_rb = std::max(1.0f, EnvFloat("BB_RT_FLAME_RB", 4.0f));
          s.motivated = EnvInt("BB_RT_MOTIVATED", look ? 1 : 0);
@@ -2102,7 +1698,7 @@ index d941071..ea8544e 100644
          s.player_light = std::clamp(EnvFloat("BB_RT_PLAYER_LIGHT", 0.15f), 0.0f, 1.0f);
          s.direct = EnvInt("BB_RT_DIRECT", look ? 1 : 0);
          s.compare = EnvInt("BB_RT_COMPARE", 0);
-@@ -3277,14 +4186,14 @@ bool Ready(void* device_handle) {
+@@ -3277,14 +3957,14 @@ bool Ready(void* device_handle) {
          s.moon_haze_g = std::clamp(EnvFloat("BB_RT_MOON_HAZE_G", 0.5f), -0.9f, 0.9f);
          s.moon_haze_dist = std::clamp(EnvFloat("BB_RT_MOON_HAZE_DIST", 40.0f), 1.0f, 200.0f);
          s.moon_haze_open = std::clamp(EnvFloat("BB_RT_MOON_HAZE_OPEN", 8.0f), 0.5f, 300.0f);
@@ -2120,7 +1716,7 @@ index d941071..ea8544e 100644
                      s.direct ? "ours" : "the game's", s.dl_src, s.dl_core, s.dl_range, s.dl_gain, s.dl_spec,
                      s.dl_wrap, s.dl_size);
          if (const char* pp = std::getenv("BB_RT_PROBE_PX"); pp && std::sscanf(pp, "%d,%d", &s.probe_x, &s.probe_y) != 2) {
-@@ -3299,7 +4208,23 @@ bool Ready(void* device_handle) {
+@@ -3299,7 +3979,23 @@ bool Ready(void* device_handle) {
          s.ae_hold = std::clamp(EnvFloat("BB_RT_AE_HOLD", 0.25f), 0.0f, 2.0f);
          s.refl_split = EnvInt("BB_RT_REFLECT_SPLIT", 0);
          s.fog_shaft = std::clamp(EnvFloat("BB_RT_FOG_SHAFT", 0.6f), 0.0f, 1.0f);
@@ -2145,7 +1741,7 @@ index d941071..ea8544e 100644
          s.refl_strength = std::clamp(EnvFloat("BB_RT_REFLECT_STRENGTH", 1.0f), 0.0f, 1.0f);
          s.ambient_spec = std::max(0.0f, EnvFloat("BB_RT_AMBIENT_SPEC", drama ? 0.5f : 1.0f));
          s.moon = EnvInt("BB_RT_MOON", 1);
-@@ -3309,7 +4234,7 @@ bool Ready(void* device_handle) {
+@@ -3309,7 +4005,7 @@ bool Ready(void* device_handle) {
          s.shadow_bias = EnvFloat("BB_RT_SHADOW_BIAS", 0.03f);
          s.light_clear = EnvFloat("BB_RT_LIGHT_CLEAR", 0.5f);
          s.shadow_strength = std::clamp(EnvFloat("BB_RT_SHADOW_STRENGTH", 1.0f), 0.0f, 1.0f);
@@ -2154,7 +1750,7 @@ index d941071..ea8544e 100644
                      "history %.0f, sky %.2f), light shadows %s (%d rays, 1/%d resolution, bias %.3f, "
                      "clear %.2f, strength %.2f), moon %s, ambient %.2f (reflections %.2f), GPU timing "
                      "%s, y %s\n",
-@@ -3325,7 +4250,37 @@ bool Ready(void* device_handle) {
+@@ -3325,6 +4021,15 @@ bool Ready(void* device_handle) {
  
  namespace {
  /// The end of a frame's ray tracing: the next frame's ring slot.
@@ -2167,32 +1763,10 @@ index d941071..ea8544e 100644
 +    RtLog("Ray tracing: frame %u: %s\n", s.frame, line.c_str());
 +}
 +
-+// The frame's light runs when one stopped early, or (BB_RT_RUN_LOG) when there was more than one.
-+void FlushRuns(State& s) {
-+    static const bool run_log = std::getenv("BB_RT_RUN_LOG") != nullptr;
-+    bool odd = run_log && s.runs.size() > 1;
-+    for (const auto& r : s.runs) odd = odd || !r.exit.empty() || !r.done;
-+    if (odd) {
-+        std::string line = "light runs: " + std::to_string(s.runs.size());
-+        for (const auto& r : s.runs) {
-+            char b[256];
-+            std::snprintf(b, sizeof(b), " [%ux%u, %u lights%s%s, %u halos, ended by %s %016llx%s%s]", r.w, r.h, r.lights,
-+                          r.moon ? ", moon" : r.camera ? "" : ", NO CAMERA", r.local ? ", local" : "", r.halos, r.end.empty() ? "?" : r.end.c_str(),
-+                          (unsigned long long)r.end_ps, r.exit.empty() ? (r.done ? "" : ", not finished") : ", stopped: ",
-+                          r.exit.c_str());
-+            line += b;
-+        }
-+        NoteLine(s, line);
-+    }
-+    s.runs.clear();
-+}
-+
  void NextFrame(State& s) {
-+    FlushRuns(s);
      ++s.frame;
      s.scene_built = false;
-     s.scene_blas = nil;
-@@ -3352,7 +4307,7 @@ static void ApplyShotSettings(State& s, int index) {
+@@ -3352,7 +4057,7 @@ static void ApplyShotSettings(State& s, int index) {
          }
          all = all.substr(semi + 1);
      }
@@ -2201,7 +1775,7 @@ index d941071..ea8544e 100644
      size_t at = 0;
      while (at < group.size()) {
          size_t comma = group.find(',', at);
-@@ -3423,13 +4378,48 @@ static void ApplyShotSettings(State& s, int index) {
+@@ -3423,13 +4128,48 @@ static void ApplyShotSettings(State& s, int index) {
          else if (k == "FOG") s.fog_shafts = int(v);
          else if (k == "GI") s.gi_on = int(v);
          else if (k == "REFLECT") s.reflections = int(v);
@@ -2251,143 +1825,15 @@ index d941071..ea8544e 100644
      if (s.ok && !s.shots_started) {
          s.shots_started = true;
          ApplyShotSettings(s, 0);
-@@ -3469,11 +4459,135 @@ void SetAlbedo(void* texture, bool logical_srgb) {
- }
- 
- namespace {
-+/// BB_RT_PICK: the per-light counts of ring slot `ring` (that frame is done), the lights reaching
-+/// the most pixels first, then cleared. True if anything was logged.
-+bool PickLights(State& s, uint32_t ring, float* slot) {
-+    auto* lc = reinterpret_cast<uint32_t*>(slot + 256);
-+    const auto& info = s.pick_lights[ring];
-+    struct Row {
-+        uint32_t i, reach, traced, blocked, untraced;
-+    };
-+    std::vector<Row> rows;
-+    for (uint32_t i = 0; i < 256; ++i) {
-+        if (lc[i * 4] || lc[i * 4 + 1] || lc[i * 4 + 3]) rows.push_back({i, lc[i * 4], lc[i * 4 + 1], lc[i * 4 + 2], lc[i * 4 + 3]});
-+    }
-+    std::memset(lc, 0, 256 * 4 * 4);
-+    // Rays each instance blocked, by key (instance i: the TLAS order of that frame); the keys whose
-+    // count jumped since the last frame logged, and whether they were in that frame's TLAS.
-+    auto* ic = reinterpret_cast<uint32_t*>(slot + 256 + 1024);
-+    const auto& insts = s.pick_inst[ring];
-+    std::unordered_map<uint64_t, uint32_t> blocks;
-+    std::unordered_map<uint64_t, size_t> where;
-+    for (size_t i = 0; i < insts.size(); ++i) where.emplace(insts[i].key, i);
-+    for (uint32_t i = 0; i < 4096 && i < insts.size(); ++i) {
-+        if (ic[i]) blocks[insts[i].key] += ic[i];
-+    }
-+    std::memset(ic, 0, 4096 * 4);
-+        std::memset(lc, 0, 256 * 4 * 4);
-+    if (rows.empty()) return false;
-+    std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.reach > b.reach; });
-+    RtLog("Ray tracing: pick lights frame %u: %zu lights reach the screen (pixels reached, traced, blocked, untraced)\n",
-+          s.frame - Ring, rows.size());
-+    {
-+        static const char* const kinds[] = {"cached", "new", "refit", "dyn-kept", "kept-out-of-view"};
-+        std::vector<std::pair<uint64_t, std::pair<uint32_t, uint32_t>>> jumps;
-+        for (const auto& [k, n] : blocks) {
-+            auto it = s.pick_prev_blocks.find(k);
-+            const uint32_t was = it == s.pick_prev_blocks.end() ? 0u : it->second;
-+            if (std::max(n, was) >= 300 && (n > was ? n - was : was - n) >= 300) jumps.push_back({k, {was, n}});
-+        }
-+        for (const auto& [k, was] : s.pick_prev_blocks) {
-+            if (!blocks.count(k) && was >= 300) jumps.push_back({k, {was, 0u}});
-+        }
-+        for (const auto& [k, c] : jumps) {
-+            auto w = where.find(k);
-+            if (w == where.end()) {
-+                RtLog("  blocks %016llx: %u -> %u, NOT in this frame's TLAS\n", (unsigned long long)k, c.first, c.second);
-+            } else {
-+                const auto& p = insts[w->second];
-+                RtLog("  blocks %016llx: %u -> %u, in the TLAS as #%zu ps %016llx %s built %u mask %u%s%s\n", (unsigned long long)k,
-+                      c.first, c.second, w->second, (unsigned long long)p.ps, kinds[std::min(p.kind, 4u)], p.built, p.mask,
-+                      p.alpha ? " alpha" : "", p.uvs ? " uvs" : "");
-+            }
-+        }
-+        if ((s.frame % 30) == 0) {
-+            std::vector<std::pair<uint32_t, uint64_t>> top;
-+            for (const auto& [k, n] : blocks) top.push_back({n, k});
-+            std::sort(top.rbegin(), top.rend());
-+            for (size_t i = 0; i < std::min<size_t>(top.size(), 6); ++i) {
-+                RtLog("  top blocker %016llx: %u rays\n", (unsigned long long)top[i].second, top[i].first);
-+            }
-+        }
-+        s.pick_prev_blocks = std::move(blocks);
-+    }
-+    for (size_t k = 0; k < std::min<size_t>(rows.size(), 8); ++k) {
-+        const Row& w = rows[k];
-+        if (w.i < info.size()) {
-+            const auto& l = info[w.i];
-+            RtLog("  light %3u col %6.2f %6.2f %6.2f R %5.1f kind %u lamp %.2f world %8.2f %8.2f %8.2f: %7u %7u %7u %7u\n", w.i,
-+                  l.col[0], l.col[1], l.col[2], l.range, l.kind, l.lamp, l.w[0], l.w[1], l.w[2], w.reach, w.traced, w.blocked,
-+                  w.untraced);
-+        } else {
-+            RtLog("  light %3u (?): %7u %7u %7u %7u\n", w.i, w.reach, w.traced, w.blocked, w.untraced);
-+        }
-+    }
-+    return true;
-+}
-+
-+/// BB_RT_PICK: the record ring slot `ring` holds (its frame is done, frames in flight < Ring), with
-+/// what each blocking instance was. One line for the pixel, one per light traced there.
-+void PickLog(State& s, uint32_t ring) {
-+    if (!s.pick_buf || s.pick_logged >= s.pick_frames) return;
-+    float* r = static_cast<float*>(s.pick_buf.contents) + ring * PickSlot;
-+    bool printed = PickLights(s, ring, r);
-+    if (r[0] != 1.0f) {
-+        if (printed) ++s.pick_logged;
-+        return;
-+    }
-+    r[0] = 0.0f;
-+    ++s.pick_logged;
-+    const auto& insts = s.pick_inst[ring];
-+    static const char* const kinds[] = {"cached", "new", "refit", "dyn-kept", "kept-out-of-view"};
-+    const auto inst = [&](float id) -> std::string {
-+        if (id < 0.0f) return id < -1.5f ? "-" : "none";
-+        const size_t i = size_t(id);
-+        char b[200];
-+        if (i >= insts.size()) {
-+            std::snprintf(b, sizeof(b), "#%zu (?)", i);
-+        } else {
-+            const auto& p = insts[i];
-+            std::snprintf(b, sizeof(b), "#%zu key %016llx ps %016llx %s built %u mask %u%s%s", i,
-+                          (unsigned long long)p.key, (unsigned long long)p.ps, kinds[std::min(p.kind, 4u)],
-+                          p.built, p.mask, p.alpha ? " alpha" : "", p.uvs ? " uvs" : "");
-+        }
-+        return b;
-+    };
-+    const int picked = int(r[9]);
-+    RtLog("Ray tracing: pick frame %.0f pixel %.0f,%.0f: p %.3f %.3f %.3f n %+.2f %+.2f %+.2f (%s) depth %.6f, %.0f tile lights, %d picked, "
-+          "sum %.4f lit %.4f r %.3f\n",
-+          r[1], r[14], r[15], r[2], r[3], r[4], r[5], r[6], r[7], r[250] != 0.0f ? "G-buffer normal" : "depth normal", r[10], r[8], picked, r[11], r[12], r[13]);
-+    for (int k = 0; k < std::min(picked, 8); ++k) {
-+        const float* o = r + 16 + k * 28;
-+        if (o[2] != 0.0f) {
-+            RtLog("  light %.0f weight %.4f: under the minimum share, untraced\n", o[0], o[1]);
-+            continue;
-+        }
-+        RtLog("  light %.0f at %.3f %.3f %.3f col %.2f %.2f %.2f R %.1f weight %.4f size %.3f clear %.2f | ray from %.3f %.3f %.3f "
-+              "dir %+.3f %+.3f %+.3f len %.3f | %s by %s at %.3f | alpha %.0f sampled %.0f rejected (first %s) | candidates %.0f | "
-+              "any mask: %s at %.3f\n",
-+              o[0], o[3], o[4], o[5], o[6], o[7], o[8], o[9], o[1], o[18], o[17], o[10], o[11], o[12], o[13], o[14], o[15], o[16],
-+              o[19] > 0.5f ? "BLOCKED" : o[19] < -1.5f ? "not traced (len <= 0)" : "lit", inst(o[20]).c_str(), o[21], o[22], o[23],
-+              inst(o[24]).c_str(), o[27], inst(o[25]).c_str(), o[26]);
-+    }
-+}
-+
- /// The frame's view positions, BLASes (the cache) and TLAS into f.command_buffer: once a frame,
- /// at the light pass (EndLights) or else at the end (Encode). Locked by the caller.
+@@ -3474,6 +4214,7 @@ void SetAlbedo(void* texture, bool logical_srgb) {
  bool BuildScene(State& s, const Frame& f, std::string& error) {
      {
          const auto cpu_start = std::chrono::steady_clock::now();
 +        const uint64_t refits_before = s.stat_refitted;
-+        if (s.pick_at > 0.0f) PickLog(s, s.frame % Ring);
          id<MTLCommandBuffer> cmd = (__bridge id<MTLCommandBuffer>)f.command_buffer;
          id<MTLBuffer> positions = (__bridge id<MTLBuffer>)f.positions;
          if (!cmd || !positions) {
-@@ -3504,6 +4618,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+@@ -3504,6 +4245,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
          }
          const uint64_t view_needed = (uint64_t(Pad) + f.positions_count) * 16;
          if (!s.view || s.view_bytes < view_needed) {
@@ -2395,7 +1841,7 @@ index d941071..ea8544e 100644
              s.view = [s.device newBufferWithLength:view_needed options:MTLResourceStorageModePrivate];
              s.view_bytes = view_needed;
              s.view.label = @"bbnr rt view positions";
-@@ -3543,6 +4658,22 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+@@ -3543,6 +4285,22 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
          const uint32_t ring = s.frame % Ring;
          uint64_t triangles = 0, skipped = 0, built_tris = 0, built_count = 0, dynamic_count = 0,
                   refreshed = 0, misses = 0;
@@ -2418,16 +1864,7 @@ index d941071..ea8544e 100644
          struct Build {
              id<MTLAccelerationStructure> target;
              MTLPrimitiveAccelerationStructureDescriptor* desc;
-@@ -3560,6 +4691,8 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
-             uint32_t channel = 3;
-             uint64_t ps = 0; ///< the draw's pixel shader
-             uint64_t key = 0; ///< the draw's identity across frames
-+            uint32_t kind = 0; ///< BB_RT_PICK: 0 cached static, 1 built this frame, 2 animated or repeated (refit or built), 3 animated kept from an earlier frame, 4 kept out of view
-+            uint32_t built = 0; ///< BB_RT_PICK: the frame its structure was built
-         };
-         struct Gather {
-             id<MTLBuffer> index;
-@@ -3578,6 +4711,20 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+@@ -3578,6 +4336,20 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
          std::unordered_map<uint64_t, uint32_t> occurrences;
          for (const Draw& d : s.draws) ++occurrences[d.key];
          int64_t refresh_budget = s.refresh_tris;
@@ -2448,7 +1885,7 @@ index d941071..ea8544e 100644
          const auto new_blas = [&](uint64_t bytes) -> id<MTLAccelerationStructure> {
              id<MTLAccelerationStructure> a = [s.device newAccelerationStructureWithSize:bytes];
              if (a) s.cache_bytes += bytes;
-@@ -3589,6 +4736,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+@@ -3589,6 +4361,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
              s.retired.emplace_back(s.frame, a);
          };
          for (const Draw& d : s.draws) {
@@ -2456,7 +1893,7 @@ index d941071..ea8544e 100644
              id<MTLBuffer> index = (__bridge id<MTLBuffer>)d.index_buffer;
              if (!index || d.index_count < 3 || (d.index_size != 2 && d.index_size != 4) ||
                  d.index_offset % d.index_size != 0 ||
-@@ -3620,11 +4768,18 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+@@ -3620,11 +4393,18 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
                      [MTLPrimitiveAccelerationStructureDescriptor descriptor];
                  desc.geometryDescriptors = @[ g ];
                  triangles += tris;
@@ -2476,16 +1913,13 @@ index d941071..ea8544e 100644
                  // Alpha tested with its texture and UVs: the entry keeps the UVs of its triangles
                  // (gathered once from a frame's stored UVs) and the rays test the texel.
                  // Its surface (alpha test, GI's colour and normal at hits): the UVs of each triangle
-@@ -3670,50 +4825,167 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+@@ -3670,41 +4450,149 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
                                   MTLAccelerationStructureUsageRefit;
                      const MTLAccelerationStructureSizes sz =
                          [s.device accelerationStructureSizesWithDescriptor:desc];
 -                    const uint32_t last = (ring + Ring - 1) % Ring;
 -                    if (!e.dyn[ring] || e.dyn_bytes[ring] < sz.accelerationStructureSize) {
 -                        retire(e.dyn[ring]);
--                        const uint64_t bytes = sz.accelerationStructureSize + sz.accelerationStructureSize / 4;
--                        e.dyn[ring] = new_blas(bytes);
--                        e.dyn_bytes[ring] = e.dyn[ring] ? bytes : 0;
 +                    // BB_RT_DYN_NEAR / FAR: a skinned draw (drawn once) far from the camera keeps
 +                    // its newest structure for 2 or 4 frames, placed by the camera's motion since
 +                    // it was made, instead of a refit every frame. Its shadow lags its pose by up
@@ -2494,24 +1928,7 @@ index d941071..ea8544e 100644
 +                    if (skinned_once) {
 +                        probe_keys.push_back(key);
 +                        probe_idx.push_back(uint32_t(first));
-                     }
--                    if (!e.dyn[ring]) {
--                        ++skipped;
--                        continue;
--                    }
--                    const bool refit = e.dyn[last] && e.dyn_frame[last] + 1 == s.frame &&
--                                       e.dyn_tris == tris &&
--                                       s.frame - e.dyn_built < uint32_t(s.dyn_rebuild) &&
--                                       e.dyn_bytes[ring] >= e.dyn_bytes[last];
--                    builds.push_back({e.dyn[ring], desc, scratch_used, refit ? e.dyn[last] : nil});
--                    scratch_used = align(scratch_used + (refit ? sz.refitScratchBufferSize
--                                                                : sz.buildScratchBufferSize));
--                    if (refit) {
--                        ++s.stat_refitted;
--                    } else {
--                        e.dyn_built = s.frame;
--                        built_tris += tris;
--                        ++built_count;
++                    }
 +                    const int cur = e.dyn_cur;
 +                    const bool cur_ok = cur >= 0 && e.dyn[cur] && e.dyn_tris == tris && e.dyn_view_ok &&
 +                                        s.frame > e.dyn_frame[cur];
@@ -2522,9 +1939,7 @@ index d941071..ea8544e 100644
 +                        } else if (s.dyn_near > 0.0f && e.dyn_dist >= s.dyn_near) {
 +                            period = 2;
 +                        }
-                     }
--                    e.dyn_tris = tris;
--                    e.dyn_frame[ring] = s.frame;
++                    }
 +                    bool keep = period > 1 && cur_ok && s.frame - e.dyn_frame[cur] < period;
 +                    // Over the rebuild budget, a full build waits: the periodic one refits once
 +                    // more, one with a structure of the same triangles keeps it a frame, and one
@@ -2587,33 +2002,40 @@ index d941071..ea8544e 100644
 +                        ++s.stat_skinned;
 +                        s.dyn_blas_now.insert((__bridge void*)e.dyn[cur]);
 +                        if (s.skin_mask >= 0) in.mask = uint32_t(s.skin_mask);
-+                        in.kind = 3;
-+                        in.built = e.dyn_frame[cur];
 +                        insts.push_back(in);
 +                        continue;
 +                    }
 +                    if (!e.dyn[dst] || e.dyn_bytes[dst] < sz.accelerationStructureSize) {
 +                        retire(e.dyn[dst]);
-+                        const uint64_t bytes = sz.accelerationStructureSize + sz.accelerationStructureSize / 4;
+                         const uint64_t bytes = sz.accelerationStructureSize + sz.accelerationStructureSize / 4;
+-                        e.dyn[ring] = new_blas(bytes);
+-                        e.dyn_bytes[ring] = e.dyn[ring] ? bytes : 0;
 +                        e.dyn[dst] = new_blas(bytes);
 +                        e.dyn_bytes[dst] = e.dyn[dst] ? bytes : 0;
 +                        if (cur == dst) e.dyn_cur = -1;
-+                    }
+                     }
+-                    if (!e.dyn[ring]) {
 +                    if (!e.dyn[dst]) {
-+                        ++skipped;
-+                        continue;
-+                    }
+                         ++skipped;
+                         continue;
+                     }
+-                    const bool refit = e.dyn[last] && e.dyn_frame[last] + 1 == s.frame &&
+-                                       e.dyn_tris == tris &&
+-                                       s.frame - e.dyn_built < uint32_t(s.dyn_rebuild) &&
+-                                       e.dyn_bytes[ring] >= e.dyn_bytes[last];
+-                    builds.push_back({e.dyn[ring], desc, scratch_used, refit ? e.dyn[last] : nil});
 +                    // Refitted from the newest structure (the last frame's, or a kept one's).
 +                    const bool refit = cur >= 0 && cur != dst && e.dyn[cur] && e.dyn_cur == cur &&
 +                                       s.frame - e.dyn_frame[cur] <= 8 && e.dyn_tris == tris &&
 +                                       (budget_refit || s.frame - e.dyn_built < uint32_t(s.dyn_rebuild)) &&
 +                                       e.dyn_bytes[dst] >= e.dyn_bytes[cur];
 +                    builds.push_back({e.dyn[dst], desc, scratch_used, refit ? e.dyn[cur] : nil});
-+                    scratch_used = align(scratch_used + (refit ? sz.refitScratchBufferSize
-+                                                                : sz.buildScratchBufferSize));
-+                    if (refit) {
-+                        ++s.stat_refitted;
-+                    } else {
+                     scratch_used = align(scratch_used + (refit ? sz.refitScratchBufferSize
+                                                                 : sz.buildScratchBufferSize));
+                     if (refit) {
+                         ++s.stat_refitted;
+                     } else {
+-                        e.dyn_built = s.frame;
 +                        // Why a full build: no structure to refit from, another triangle count,
 +                        // the last one too old, the periodic rebuild, or the slot (same or smaller).
 +                        const int why = cur < 0 || !e.dyn[cur] || e.dyn_cur != cur ? 0
@@ -2632,11 +2054,12 @@ index d941071..ea8544e 100644
 +                                                   ? uint32_t((key >> 17) % uint64_t(s.dyn_rebuild)) : 0u;
 +                        e.dyn_built = s.frame - phase;
 +                        if (e.dyn_built == 0) e.dyn_built = 1;
-+                        built_tris += tris;
-+                        ++built_count;
+                         built_tris += tris;
+                         ++built_count;
 +                        spend(tris);
-+                    }
-+                    e.dyn_tris = tris;
+                     }
+                     e.dyn_tris = tris;
+-                    e.dyn_frame[ring] = s.frame;
 +                    e.dyn_frame[dst] = s.frame;
 +                    e.dyn_use[dst] = s.frame;
 +                    e.dyn_cur = dst;
@@ -2655,10 +2078,7 @@ index d941071..ea8544e 100644
                      // Tests: BB_RT_SKIN_MASK / BB_RT_DYN_MASK set skinned / other dynamic instances'
                      // ray mask (0: in no ray).
                      if (d.dynamic && s.skin_mask >= 0) in.mask = uint32_t(s.skin_mask);
-                     if (!d.dynamic && s.dyn_mask >= 0) in.mask = uint32_t(s.dyn_mask);
-+                    in.kind = 2;
-+                    in.built = e.dyn_built;
-                     insts.push_back(in);
+@@ -3713,7 +4601,12 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
                      continue;
                  }
                  const bool stale = e.blas && s.frame - e.built_frame > uint32_t(s.refresh_frames) &&
@@ -2672,7 +2092,7 @@ index d941071..ea8544e 100644
                  if (!e.blas || e.triangles != tris || stale) {
                      const MTLAccelerationStructureSizes sz =
                          [s.device accelerationStructureSizesWithDescriptor:desc];
-@@ -3737,12 +5009,15 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+@@ -3737,6 +4630,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
                      scratch_used = align(scratch_used + sz.buildScratchBufferSize);
                      built_tris += tris;
                      ++built_count;
@@ -2680,24 +2100,7 @@ index d941071..ea8544e 100644
                      Inst in{blas, {}};
                      in.ps = d.ps_hash;
                      in.key = d.key;
-                     std::copy(identity, identity + 12, in.t);
-                     set_alpha(in, e);
-                     remember(e, in);
-+                    in.kind = 1;
-+                    in.built = s.frame;
-                     insts.push_back(in);
-                 } else {
-                     // view_now * inv_view_built: the built frame's view space to this frame's.
-@@ -3751,6 +5026,8 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
-                     in.key = d.key;
-                     set_alpha(in, e);
-                     remember(e, in);
-+                    in.kind = 0;
-+                    in.built = e.built_frame;
-                     const float* v = f.view;
-                     const float* w = e.inv_view;
-                     for (int r = 0; r < 3; ++r) {
-@@ -3764,11 +5041,18 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+@@ -3764,11 +4658,18 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
                  }
              }
          }
@@ -2717,16 +2120,7 @@ index d941071..ea8544e 100644
                      continue;
                  }
                  Inst in{e.blas, {}};
-@@ -3782,6 +5066,8 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
-                     in.channel = e.inst_channel;
-                 }
-                 if (in.tex && !in.uvs) in.tex = nil;
-+                in.kind = 4;
-+                in.built = e.built_frame;
-                 const float* v = f.view;
-                 const float* w = e.inv_view;
-                 for (int r = 0; r < 3; ++r) {
-@@ -3803,7 +5089,8 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+@@ -3803,7 +4704,8 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
          // flight can use them.
          if (s.frame % 60 == 0) {
              for (auto it = s.cache.begin(); it != s.cache.end();) {
@@ -2736,7 +2130,7 @@ index d941071..ea8544e 100644
                      if (it->second.uvs) s.retired_uvs.emplace_back(s.frame, it->second.uvs);
                      retire(it->second.blas);
                      for (auto& a : it->second.dyn) retire(a);
-@@ -3812,9 +5099,30 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+@@ -3812,9 +4714,30 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
                      ++it;
                  }
              }
@@ -2769,7 +2163,7 @@ index d941071..ea8544e 100644
          {
              // Diagnostics: keys new or gone since the last frame.
              std::unordered_map<uint64_t, int> last;
-@@ -3844,6 +5152,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+@@ -3844,6 +4767,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
          const uint64_t inst_bytes = insts.size() * sizeof(MTLAccelerationStructureInstanceDescriptor);
          if (!s.instances[ring] || s.instance_bytes[ring] < inst_bytes) {
              const uint64_t bytes = inst_bytes * 2;
@@ -2777,7 +2171,7 @@ index d941071..ea8544e 100644
              s.instances[ring] = [s.device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
              s.instance_bytes[ring] = bytes;
          }
-@@ -3874,6 +5183,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+@@ -3874,6 +4798,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
          {
              const uint64_t rec_bytes = std::max<uint64_t>(insts.size(), 1) * sizeof(InstRec);
              if (!s.inst_recs[ring] || s.inst_rec_bytes[ring] < rec_bytes) {
@@ -2785,7 +2179,7 @@ index d941071..ea8544e 100644
                  s.inst_recs[ring] = [s.device newBufferWithLength:rec_bytes * 2 options:MTLResourceStorageModeShared];
                  s.inst_rec_bytes[ring] = s.inst_recs[ring] ? rec_bytes * 2 : 0;
              }
-@@ -3915,6 +5225,12 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+@@ -3915,6 +4840,12 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
                      r.tex = slot_of(insts[i].tex);
                      r.flags |= 1u | (insts[i].channel << 1);
                      ++s.stat_alpha_instances;
@@ -2798,7 +2192,7 @@ index d941071..ea8544e 100644
                  }
                  if (insts[i].albedo) {
                      r.albedo = slot_of(insts[i].albedo);
-@@ -3931,6 +5247,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+@@ -3931,6 +4862,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
              s.stat_alpha_textures += table.size();
              const uint64_t table_bytes = std::max<size_t>(table.size(), 1) * sizeof(MTLResourceID);
              if (!s.tex_table[ring] || s.tex_table_bytes[ring] < table_bytes) {
@@ -2806,7 +2200,7 @@ index d941071..ea8544e 100644
                  s.tex_table[ring] = [s.device newBufferWithLength:table_bytes * 2 options:MTLResourceStorageModeShared];
                  s.tex_table_bytes[ring] = s.tex_table[ring] ? table_bytes * 2 : 0;
              }
-@@ -3958,6 +5275,33 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+@@ -3958,6 +4890,33 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
              [enc endEncoding];
              s.stat_uv_gathers += gathers.size();
          }
@@ -2840,7 +2234,7 @@ index d941071..ea8544e 100644
          MTLInstanceAccelerationStructureDescriptor* tdesc =
              [MTLInstanceAccelerationStructureDescriptor descriptor];
          tdesc.instanceCount = insts.size();
-@@ -3968,6 +5312,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+@@ -3968,6 +4927,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
          const MTLAccelerationStructureSizes tsz = [s.device accelerationStructureSizesWithDescriptor:tdesc];
          if (!s.tlas[ring] || s.tlas_bytes[ring] < tsz.accelerationStructureSize) {
              const uint64_t bytes = tsz.accelerationStructureSize * 2;
@@ -2848,7 +2242,7 @@ index d941071..ea8544e 100644
              s.tlas[ring] = [s.device newAccelerationStructureWithSize:bytes];
              s.tlas_bytes[ring] = bytes;
          }
-@@ -3975,6 +5320,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+@@ -3975,6 +4935,7 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
          const uint64_t scratch_total = align(scratch_used + tsz.buildScratchBufferSize);
          if (!s.scratch[ring] || s.scratch_bytes[ring] < scratch_total) {
              const uint64_t bytes = scratch_total + scratch_total / 2;
@@ -2856,7 +2250,7 @@ index d941071..ea8544e 100644
              s.scratch[ring] = [s.device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
              s.scratch_bytes[ring] = bytes;
          }
-@@ -4032,6 +5378,10 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+@@ -4032,6 +4993,10 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
          s.stat_dynamic += dynamic_count;
          s.stat_refreshed += refreshed;
          s.stat_misses += misses;
@@ -2867,7 +2261,7 @@ index d941071..ea8544e 100644
          s.stat_cpu_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
                                                                       cpu_start).count();
          if (timing) {
-@@ -4046,7 +5396,9 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
+@@ -4046,7 +5011,9 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
                  for (int i = 0; i < 3; ++i) {
                      const uint64_t a = t[i * 2].timestamp, b = t[i * 2 + 1].timestamp;
                      if (a != MTLCounterErrorValue && b != MTLCounterErrorValue && b >= a) {
@@ -2878,29 +2272,7 @@ index d941071..ea8544e 100644
                      }
                  }
              }];
-@@ -4057,6 +5409,21 @@ bool BuildScene(State& s, const Frame& f, std::string& error) {
-         s.scene_inst_blas.clear();
-         s.scene_inst_ps.clear();
-         s.scene_inst_key.clear();
-+        if (s.pick_at > 0.0f) {
-+            auto& pi = s.pick_inst[ring];
-+            pi.clear();
-+            for (const Inst& in : insts) {
-+                State::PickInst p;
-+                p.key = in.key;
-+                p.ps = in.ps;
-+                p.mask = in.mask;
-+                p.kind = in.kind;
-+                p.built = in.built;
-+                p.alpha = in.tex != nil;
-+                p.uvs = in.uvs != nil;
-+                pi.push_back(p);
-+            }
-+        }
-         for (const Inst& in : insts) {
-             s.scene_inst_ps.push_back(in.ps);
-             s.scene_inst_key.push_back(in.key);
-@@ -4082,6 +5449,8 @@ bool Encode(const Frame& f, std::string& error) {
+@@ -4082,6 +5049,8 @@ bool Encode(const Frame& f, std::string& error) {
          s.history_valid = false;
          s.ratio_history = false;
          s.refl_history = false;
@@ -2909,7 +2281,7 @@ index d941071..ea8544e 100644
          s.prev_scene_valid = false;
          s.fog_history = false;
          s.ae_valid = false;
-@@ -4114,6 +5483,7 @@ bool Encode(const Frame& f, std::string& error) {
+@@ -4114,6 +5083,7 @@ bool Encode(const Frame& f, std::string& error) {
          const uint32_t slot = s.frame % SampleFrames;
          const uint32_t base = slot * SamplesPerFrame;
          const bool timing = s.timing;
@@ -2917,7 +2289,7 @@ index d941071..ea8544e 100644
          const auto compute = [&](uint32_t pass) -> id<MTLComputeCommandEncoder> {
              if (!timing) return [cmd computeCommandEncoder];
              MTLComputePassDescriptor* pd = [MTLComputePassDescriptor computePassDescriptor];
-@@ -4154,13 +5524,18 @@ bool Encode(const Frame& f, std::string& error) {
+@@ -4154,13 +5124,18 @@ bool Encode(const Frame& f, std::string& error) {
              const uint64_t bytes = (2 + MaxVoters) * 4;
              const uint64_t acc_bytes = uint64_t(MaxVoters) * 12 * 4, glow_bytes = uint64_t(MaxVoters) * 4;
              if (!s.portal_votes[ring]) {
@@ -2936,7 +2308,7 @@ index d941071..ea8544e 100644
                  s.window_pts[ring] = [s.device newBufferWithLength:4096 * 16 options:MTLResourceStorageModeShared];
                  if (s.window_pts_count[ring]) std::memset(s.window_pts_count[ring].contents, 0, 16);
                  s.portal_pending[ring] = false;
-@@ -4408,12 +5783,26 @@ bool Encode(const Frame& f, std::string& error) {
+@@ -4408,12 +5383,26 @@ bool Encode(const Frame& f, std::string& error) {
              const bool fog_now = s.fog_shafts && (s.debug_mode == 0 || s.debug_mode == 10 || s.debug_mode == 11) && s.fog_buf && s.fog_bytes >= 96 &&
                                   s.sets_buf && s.sets_bytes >= 288 && s.set_ids &&
                                   s.set_ids.width == f.width && s.set_ids.height == f.height;
@@ -2965,7 +2337,7 @@ index d941071..ea8544e 100644
                      s.fog_history = false;
                  }
                  FogParams FP{};
-@@ -4433,6 +5822,7 @@ bool Encode(const Frame& f, std::string& error) {
+@@ -4433,6 +5422,7 @@ bool Encode(const Frame& f, std::string& error) {
                  FP.frame = s.frame;
                  FP.history_valid = s.fog_history && f.camera_valid && !f.reset ? 1u : 0u;
                  if (!s.fog_stats) {
@@ -2973,7 +2345,7 @@ index d941071..ea8544e 100644
                      s.fog_stats = [s.device newBufferWithLength:16 * Ring options:MTLResourceStorageModeShared];
                      std::memset(s.fog_stats.contents, 0, 16 * Ring);
                  }
-@@ -4446,12 +5836,13 @@ bool Encode(const Frame& f, std::string& error) {
+@@ -4446,12 +5436,13 @@ bool Encode(const Frame& f, std::string& error) {
                      static const bool fog_log = std::getenv("BB_RT_FOG_LOG") != nullptr;
                      if (fog_log && s.frame % 60 == 0) {
                          const uint32_t samples = ((fw + 15) / 16) * ((fh + 15) / 16);
@@ -2988,7 +2360,7 @@ index d941071..ea8544e 100644
                  FP.split = s.fog_split != 0 || s.shadow_split != 0 ? 1u : 0u;
                  const bool lamps_now = s.lamp_density > 0.0f && s.lights_frame == s.frame && s.lbuf[ring] &&
                                         s.dbg_light_count > 0;
-@@ -4522,10 +5913,15 @@ bool Encode(const Frame& f, std::string& error) {
+@@ -4522,10 +5513,15 @@ bool Encode(const Frame& f, std::string& error) {
                  s.fog_history = true;
                  ++s.stat_fog_frames;
              }
@@ -3004,7 +2376,7 @@ index d941071..ea8544e 100644
                      s.lum_stats = [s.device newBufferWithLength:16 * Ring options:MTLResourceStorageModeShared];
                      std::memset(s.lum_stats.contents, 0, 16 * Ring);
                  }
-@@ -4555,7 +5951,7 @@ bool Encode(const Frame& f, std::string& error) {
+@@ -4555,7 +5551,7 @@ bool Encode(const Frame& f, std::string& error) {
                      s.ae_now.store(s.ae_factor, std::memory_order_relaxed);
                      static const bool ae_log = std::getenv("BB_RT_AE_LOG") != nullptr;
                      if (ae_log && s.frame % 15 == 0) {
@@ -3013,7 +2385,7 @@ index d941071..ea8544e 100644
                                      s.ae_log_avg, target, s.ae_factor);
                      }
                      s.stat_ae_log += s.ae_log_avg;
-@@ -4598,6 +5994,7 @@ bool Encode(const Frame& f, std::string& error) {
+@@ -4598,6 +5594,7 @@ bool Encode(const Frame& f, std::string& error) {
                                                       mipmapped:NO];
                          td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
                          td.storageMode = MTLStorageModePrivate;
@@ -3021,7 +2393,7 @@ index d941071..ea8544e 100644
                          s.dn_tex[i] = [s.device newTextureWithDescriptor:td];
                      }
                  }
-@@ -4656,28 +6053,41 @@ bool Encode(const Frame& f, std::string& error) {
+@@ -4656,28 +5653,41 @@ bool Encode(const Frame& f, std::string& error) {
          if (timing) {
              id<MTLCounterSampleBuffer> samples = s.samples;
              const double tick = s.tick_ns;
@@ -3071,7 +2443,7 @@ index d941071..ea8544e 100644
                          (unsigned long long)s.stat_frames, (unsigned long long)s.stat_empty,
                          double(s.stat_tris) / n, double(s.stat_geoms) / n, double(s.stat_kept) / n,
                          double(s.stat_skipped) / n,
-@@ -4688,30 +6098,64 @@ bool Encode(const Frame& f, std::string& error) {
+@@ -4688,30 +5698,64 @@ bool Encode(const Frame& f, std::string& error) {
                          double(s.stat_refreshed) / n, s.cache.size(),
                          double(s.cache_bytes) / 1048576.0, double(s.stat_new) / n,
                          double(s.stat_gone) / n, s.stat_cpu_ms / n, s.gpu_ms[0] / g, s.gpu_ms[1] / g,
@@ -3143,7 +2515,7 @@ index d941071..ea8544e 100644
                              (unsigned long long)s.stat_window_flagged, (unsigned long long)s.stat_window_pixels, s.windows.size());
                  s.stat_window_flagged = s.stat_window_pixels = 0;
              }
-@@ -4760,33 +6204,33 @@ bool Encode(const Frame& f, std::string& error) {
+@@ -4760,33 +5804,33 @@ bool Encode(const Frame& f, std::string& error) {
                              near = &sp;
                          }
                      }
@@ -3184,7 +2556,7 @@ index d941071..ea8544e 100644
                              (unsigned long long)s.stat_normal_frames, s.normal_ptrs.size());
                  s.stat_normal_frames = 0;
                  s.normal_ptrs.clear();
-@@ -4794,46 +6238,46 @@ bool Encode(const Frame& f, std::string& error) {
+@@ -4794,46 +5838,46 @@ bool Encode(const Frame& f, std::string& error) {
  
              if (s.ncount && static_cast<const uint32_t*>(s.ncount.contents)[16] > 0) {
                  uint32_t* c = static_cast<uint32_t*>(s.ncount.contents);
@@ -3243,7 +2615,7 @@ index d941071..ea8544e 100644
                              "(reference %.3f, power %.2f, %.2f..%.2f)\n",
                              s.stat_ae_log / af, std::exp2(s.stat_ae_log / af), s.stat_ae_factor / af,
                              s.ae_ref, s.ae_power, s.ae_min, s.ae_max);
-@@ -4841,21 +6285,25 @@ bool Encode(const Frame& f, std::string& error) {
+@@ -4841,21 +5885,25 @@ bool Encode(const Frame& f, std::string& error) {
                  s.stat_ae_frames = 0;
              }
              s.stat_moon_frames = s.stat_alpha_instances = s.stat_alpha_textures = s.stat_uv_gathers = 0;
@@ -3273,7 +2645,7 @@ index d941071..ea8544e 100644
                              "each, %.1f %% of rays blocked, %.2f %% of pixels below 0.9 lit, %.2f %% "
                              "below 0.5\n",
                              double(s.shadow_sum[0]) / lf, double(s.shadow_sum[5]) / px,
-@@ -4864,16 +6312,35 @@ bool Encode(const Frame& f, std::string& error) {
+@@ -4864,16 +5912,35 @@ bool Encode(const Frame& f, std::string& error) {
                              100.0 * s.shadow_sum[4] / px, 100.0 * s.shadow_sum[3] / px);
                  for (auto& v : s.shadow_sum) v = 0;
              }
@@ -3312,7 +2684,7 @@ index d941071..ea8544e 100644
                              "with the traced depth, %.2f %% hit elsewhere, %.2f %% missed; %llu sky "
                              "pixels hit\n",
                              all ? 100.0 * s.check_sum[0] / all : 0.0,
-@@ -4884,8 +6351,8 @@ bool Encode(const Frame& f, std::string& error) {
+@@ -4884,8 +5951,8 @@ bool Encode(const Frame& f, std::string& error) {
              }
              s.stat_frames = s.stat_tris = s.stat_geoms = s.stat_skipped = s.stat_empty = 0;
              s.stat_cpu_ms = 0;
@@ -3323,7 +2695,7 @@ index d941071..ea8544e 100644
          }
          NextFrame(s);
          return true;
-@@ -5030,7 +6497,7 @@ bool InverseAffine(const Affine& t, double inv[4][4]) {
+@@ -5030,7 +6097,7 @@ bool InverseAffine(const Affine& t, double inv[4][4]) {
      NSError* error = nil;
      id<MTLRenderPipelineState> p = [s.device newRenderPipelineStateWithDescriptor:d error:&error];
      if (!p) {
@@ -3332,7 +2704,7 @@ index d941071..ea8544e 100644
                      (unsigned long)f0, (unsigned long)f1,
                      error ? error.localizedDescription.UTF8String : "unknown");
      }
-@@ -5140,7 +6607,7 @@ void AddLights(const LightShader* shader, const void* const* data, const uint64_
+@@ -5140,7 +6207,7 @@ void AddLights(const LightShader* shader, const void* const* data, const uint64_
                  const float* g = floats(r.buffer, r.base + 11);
                  if ((d < 30.0f || l.col[2] > l.col[0]) && g) {
                      ++printed;
@@ -3341,7 +2713,7 @@ index d941071..ea8544e 100644
                                  (unsigned long long)shader->hash, i, d, l.value, l.col[0], l.col[1], l.col[2],
                                  g[r.base + 7], g[r.base + 8], g[r.base + 9], g[r.base + 10]);
                  }
-@@ -5150,6 +6617,12 @@ void AddLights(const LightShader* shader, const void* const* data, const uint64_
+@@ -5150,6 +6217,12 @@ void AddLights(const LightShader* shader, const void* const* data, const uint64_
      }
  }
  
@@ -3354,7 +2726,7 @@ index d941071..ea8544e 100644
  bool BeginLights(void* command_buffer, void* diffuse, void* specular, std::string& error) {
      State& s = St();
      std::scoped_lock lock{s.mutex};
-@@ -5163,20 +6636,10 @@ bool BeginLights(void* command_buffer, void* diffuse, void* specular, std::strin
+@@ -5163,20 +6236,10 @@ bool BeginLights(void* command_buffer, void* diffuse, void* specular, std::strin
          }
          for (int i = 0; i < 2; ++i) {
              id<MTLTexture> t = targets[i];
@@ -3379,17 +2751,7 @@ index d941071..ea8544e 100644
              }
          }
          id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
-@@ -5185,6 +6648,9 @@ bool BeginLights(void* command_buffer, void* diffuse, void* specular, std::strin
-         [blit copyFromTexture:targets[1] toTexture:s.before[1]];
-         [blit endEncoding];
-         s.seg_open = true;
-+        s.runs.emplace_back();
-+        s.runs.back().w = uint32_t(targets[0].width);
-+        s.runs.back().h = uint32_t(targets[0].height);
-         s.seg_diffuse = targets[0];
-         s.seg_specular = targets[1];
-         s.seg_lights.clear();
-@@ -5233,6 +6699,206 @@ bool FogShader(uint64_t ps_hash) {
+@@ -5233,6 +6296,197 @@ bool FogShader(uint64_t ps_hash) {
      return Requested() && ps_hash == hash && !St().paused.load(std::memory_order_relaxed);
  }
  
@@ -3478,7 +2840,6 @@ index d941071..ea8544e 100644
 +            lamp->world[k] += (world[k] - lamp->world[k]) * w;
 +            lamp->color[k] += (color[k] - lamp->color[k]) * w;
 +        }
-+        std::copy(color, color + 3, lamp->last);
 +        lamp->seen = s.frame;
 +        ++lamp->hits;
 +    }
@@ -3522,14 +2883,6 @@ index d941071..ea8544e 100644
 +    State& s = St();
 +    std::scoped_lock lock{s.mutex};
 +    if (what && *what) NoteLine(s, what);
-+}
-+
-+void NoteRunEnd(uint64_t ps_hash, const char* why) {
-+    State& s = St();
-+    std::scoped_lock lock{s.mutex};
-+    if (s.runs.empty()) return;
-+    s.runs.back().end = why ? why : "?";
-+    s.runs.back().end_ps = ps_hash;
 +}
 +
 +// BB_RT_HALO: right after the game's light composite, the lamp halos added into its target.
@@ -3596,7 +2949,7 @@ index d941071..ea8544e 100644
  void AddFogSets(void* buffer, uint64_t offset, uint64_t bytes) {
      State& s = St();
      std::scoped_lock lock{s.mutex};
-@@ -5264,7 +6930,7 @@ void SetLightNormal(void* texture) {
+@@ -5264,7 +6518,7 @@ void SetLightNormal(void* texture) {
          if (log && s.frame >= 900 && printed < 400 && !(s.frame == last && s.normal_frame == s.frame)) {
              ++printed;
              last = s.frame;
@@ -3605,7 +2958,7 @@ index d941071..ea8544e 100644
                          s.frame, texture, (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.pixelFormat,
                          (__bridge void*)s.gbuf[1], (__bridge void*)s.set_ids, (__bridge void*)s.gbuf_target0,
                          (__bridge void*)s.gbuf_extra);
-@@ -5304,18 +6970,8 @@ bool BeginLocalLights(void* command_buffer, std::string& error) {
+@@ -5304,18 +6558,8 @@ bool BeginLocalLights(void* command_buffer, std::string& error) {
          }
          for (int i = 0; i < 2; ++i) {
              id<MTLTexture> t = targets[i];
@@ -3626,7 +2979,7 @@ index d941071..ea8544e 100644
          }
          id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
          blit.label = @"bbnr rt lights after the moon";
-@@ -5372,7 +7028,7 @@ int LightKind(State& s, const Frame& f, const GpuLight& l, const GameLight& g) {
+@@ -5372,7 +6616,7 @@ int LightKind(State& s, const Frame& f, const GpuLight& l, const GameLight& g) {
              }
              if (dcam > 0.16f && dl > 0.09f && diff < 0.12f) {
                  s.player_lights[sig] = true;
@@ -3635,7 +2988,7 @@ index d941071..ea8544e 100644
              }
              it->second = {{w[0], w[1], w[2]}, {cam[0], cam[1], cam[2]}, now};
              if (s.player_lights.count(sig)) {
-@@ -5588,31 +7244,310 @@ static void WindowPanes(const State& s, State::WindowInfo& w) {
+@@ -5588,6 +6832,258 @@ static void WindowPanes(const State& s, State::WindowInfo& w) {
      }
  }
  
@@ -3894,20 +3247,7 @@ index d941071..ea8544e 100644
  bool EndLights(const Frame& f, std::string& error) {
      State& s = St();
      std::scoped_lock lock{s.mutex};
-     if (!s.seg_open) return true;
-     s.seg_open = false;
-+    // Diagnostics (FlushRuns): this run's lights, moon and how it ends.
-+    State::RunNote* run = s.runs.empty() ? nullptr : &s.runs.back();
-+    const auto stop = [&](const std::string& why) {
-+        if (run) run->exit = why;
-+    };
-+    if (run) {
-+        run->lights = uint32_t(s.seg_lights.size());
-+        run->local = s.seg_local_split;
-+        run->camera = f.camera_valid;
-+    }
-     {
-         static const bool log = std::getenv("BB_RT_RUN_LOG") != nullptr;
+@@ -5598,7 +7094,7 @@ bool EndLights(const Frame& f, std::string& error) {
          static int printed = 0;
          if (log && s.frame > 400 && printed < 60) {
              ++printed;
@@ -3916,20 +3256,12 @@ index d941071..ea8544e 100644
                          s.frame, s.seg_lights.size(), s.sets_buf ? 1 : 0, (unsigned long long)s.sets_bytes,
                          s.seg_local_split ? 1 : 0, s.seg_cam_valid ? 1 : 0, (__bridge void*)s.seg_diffuse,
                          (__bridge void*)s.seg_specular);
-         }
-     }
--    if (s.paused.load(std::memory_order_relaxed)) return true; // the targets keep the game's light
-+    if (s.paused.load(std::memory_order_relaxed)) {
-+        stop("paused (F9)");
-+        return true; // the targets keep the game's light
-+    }
-     @autoreleasepool {
+@@ -5609,8 +7105,20 @@ bool EndLights(const Frame& f, std::string& error) {
          ++s.stat_segments;
          s.frame_had_lights = true;
          const bool has_sets = s.moon && s.sets_buf && s.set_ids && s.sets_bytes >= 288;
 -        if ((s.seg_lights.empty() && !has_sets) || !s.seg_cam_valid) {
 -            if (!s.seg_cam_valid && has_sets) {
-+        if (run) run->moon = has_sets;
 +        // BB_RT_DIRECT_KEEP_OFF: lamps the game drew lately but not now (it may draw none at all in a
 +        // view): they need no light fit either (their world positions, this frame's camera).
 +        bool keep_any = false;
@@ -3946,33 +3278,8 @@ index d941071..ea8544e 100644
 +            if (!s.seg_cam_valid && (has_sets || (s.seg_lights.empty() && keep_any))) {
                  // No local light gave the camera rows: the moon alone needs no light fit.
              } else {
-+                stop(s.seg_lights.empty() ? "no lights and no moon" : "no camera rows in the light draws");
                  return true;
-             }
-         }
-@@ -5620,9 +7555,20 @@ bool EndLights(const Frame& f, std::string& error) {
-         id<MTLTexture> depth = (__bridge id<MTLTexture>)f.depth;
-         if (!cmd || !depth) {
-             error = "a Metal object is missing";
-+            stop(f.command_buffer ? "no depth" : "closed without shadows (no object motion positions or depth)");
-             return false;
-         }
--        if (!s.scene_built && !BuildScene(s, f, error)) return false;
-+        if (!s.scene_built && !BuildScene(s, f, error)) {
-+            stop("scene not built: " + error);
-+            return false;
-+        }
-+        // BB_RT_DEBUG_STOP (diagnostics): 1 stops the light run once the scene is built, 2 runs the
-+        // shadow pass but writes nothing into the game's light targets (no composite).
-+        static const int debug_stop = EnvInt("BB_RT_DEBUG_STOP", 0);
-+        if (debug_stop == 1) {
-+            stop("BB_RT_DEBUG_STOP 1 (scene built, nothing else)");
-+            return true;
-+        }
-         // The game's light view space to ours.
-         Affine t;
-         double best = s.seg_lights.empty() ? 0.0 : 1e9;
-@@ -5647,11 +7593,14 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -5647,10 +7155,10 @@ bool EndLights(const Frame& f, std::string& error) {
              ++s.stat_fit_failed;
              static int printed = 0;
              if (printed++ < 4) {
@@ -3984,13 +3291,9 @@ index d941071..ea8544e 100644
 +                for (float v : s.seg_cam) RtLog(" %.4g", v);
 +                RtLog("; proj %.4g %.4g %.4g %.4g\n", f.proj[0], f.proj[1], f.proj[2], f.proj[3]);
              }
-+            char why[96];
-+            std::snprintf(why, sizeof(why), "light view not matched (residual %.3g)", best);
-+            stop(why);
              return false;
          }
-         const auto& a = t.a;
-@@ -5665,7 +7614,38 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -5665,7 +7173,38 @@ bool EndLights(const Frame& f, std::string& error) {
                              s.gbuf[1].width == depth.width && s.set_ids.width == depth.width &&
                              s.set_ids.height == depth.height;
          std::vector<GpuLight> lights;
@@ -4029,7 +3332,7 @@ index d941071..ea8544e 100644
          for (const GameLight& g : s.seg_lights) {
              GpuLight l{};
              for (int k = 0; k < 3; ++k) {
-@@ -5674,11 +7654,101 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -5674,11 +7213,101 @@ bool EndLights(const Frame& f, std::string& error) {
              }
              const double r2 = g.model == 2 ? double(g.value) * g.value : 1.0 / double(g.value);
              l.pos_k[3] = float(1.0 / (r2 * scale * scale));
@@ -4133,7 +3436,7 @@ index d941071..ea8544e 100644
              if (direct && kind == 0) {
                  // A real source: inverse square from its source, windowed out at its reach.
                  const float R = float(std::sqrt(r2) * scale);
-@@ -5712,8 +7782,60 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -5712,8 +7341,60 @@ bool EndLights(const Frame& f, std::string& error) {
                      }
                  }
              }
@@ -4194,7 +3497,7 @@ index d941071..ea8544e 100644
          if (direct && s.dl_smooth < 1.0f) {
              const float* iv = f.inv_view;
              std::vector<bool> claimed(s.colour_tracks.size(), false);
-@@ -5848,7 +7970,7 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -5848,7 +7529,7 @@ bool EndLights(const Frame& f, std::string& error) {
              if (dump_at > 0.0f && since >= dump_at + next * gap && next < count && !lights.empty()) {
                  ++next;
                  const float* iv = f.inv_view;
@@ -4203,7 +3506,7 @@ index d941071..ea8544e 100644
                              since, s.frame, lights.size(), iv[3], iv[7], iv[11]);
                  static const float near = EnvFloat("BB_RT_LIGHT_DUMP_NEAR", 1e9f);
                  for (const GpuLight& l : lights) {
-@@ -5861,7 +7983,7 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -5861,7 +7542,7 @@ bool EndLights(const Frame& f, std::string& error) {
                      const bool spot = l.m[12] != 0.0f || l.m[13] != 0.0f || l.m[14] != 0.0f || l.m[15] != 0.0f;
                      float w[3];
                      for (int r = 0; r < 3; ++r) w[r] = iv[r * 4] * v[0] + iv[r * 4 + 1] * v[1] + iv[r * 4 + 2] * v[2] + iv[r * 4 + 3];
@@ -4212,7 +3515,7 @@ index d941071..ea8544e 100644
                                  l.col[0], l.col[1], l.col[2], std::floor(l.col[3]), kind, spot ? "spot" : "    ", dist,
                                  w[0], w[1], w[2]);
                      if (spot) {
-@@ -5870,23 +7992,200 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -5870,18 +7551,153 @@ bool EndLights(const Frame& f, std::string& error) {
                          float aw[3];
                          for (int r = 0; r < 3; ++r) aw[r] = iv[r * 4] * a3[0] + iv[r * 4 + 1] * a3[1] + iv[r * 4 + 2] * a3[2];
                          const float al = std::sqrt(aw[0] * aw[0] + aw[1] * aw[1] + aw[2] * aw[2]);
@@ -4276,47 +3579,6 @@ index d941071..ea8544e 100644
 +                        covered = true;
 +                        ++s.stat_glow_kept;
 +                    }
-+                }
-+                if (s.glow_log && s.frame % 30 == 0) {
-+                    // BB_RT_GLOW_LOG: the spot, the nearest game light this frame and the nearest lamp track.
-+                    int gi = -1;
-+                    float gd = 1e9f;
-+                    for (size_t i = 0; i < lights.size(); ++i) {
-+                        const GpuLight& gl = lights[i];
-+                        const float dx = gl.pos_k[0] - pv[0], dy = gl.pos_k[1] - pv[1], dz = gl.pos_k[2] - pv[2];
-+                        const float dd = std::sqrt(dx * dx + dy * dy + dz * dz);
-+                        if (dd < gd) {
-+                            gd = dd;
-+                            gi = int(i);
-+                        }
-+                    }
-+                    const State::LanternTrack* nt = nullptr;
-+                    float td = 1e9f;
-+                    for (const State::LanternTrack& lt : s.lantern_tracks) {
-+                        const float dx = lt.w[0] - g.world[0], dy = lt.w[1] - g.world[1], dz = lt.w[2] - g.world[2];
-+                        const float dd = std::sqrt(dx * dx + dy * dy + dz * dz);
-+                        if (dd < td) {
-+                            td = dd;
-+                            nt = &lt;
-+                        }
-+                    }
-+                    RtLog("Ray tracing: glow spot frame %u at %.2f %.2f %.2f, %.1f m away, %u hits, drift %.3f, colour %.3f %.3f %.3f "
-+                          "(last %.3f %.3f %.3f)%s",
-+                          s.frame, g.world[0], g.world[1], g.world[2], std::sqrt(d2), g.hits, g.drift, g.color[0], g.color[1],
-+                          g.color[2], g.last[0], g.last[1], g.last[2], covered ? ", covered" : ", glow lamp");
-+                    if (gi >= 0) {
-+                        const GpuLight& gl = lights[size_t(gi)];
-+                        RtLog("; game light %.2f m off, colour %.3f %.3f %.3f, range %.1f m, kind %d, model %d, spot %d", gd,
-+                              gl.col[0], gl.col[1], gl.col[2], gl.phys[2] > 0.0f ? 1.0f / std::sqrt(gl.phys[2]) : 0.0f,
-+                              int(std::lround((gl.col[3] - std::floor(gl.col[3])) * 10.0f)), int(std::floor(gl.col[3])),
-+                              (gl.m[12] != 0.0f || gl.m[13] != 0.0f || gl.m[14] != 0.0f || gl.m[15] != 0.0f) ? 1 : 0);
-+                    }
-+                    if (nt) {
-+                        RtLog("; track %.2f m off, sum %.3f, %u frames, %u ago, fixed %d warm %d flickers %d mobile %d", td, nt->sum,
-+                              nt->frames, s.frame - nt->last, nt->fixed ? 1 : 0, nt->warm ? 1 : 0, nt->flickers ? 1 : 0,
-+                              nt->mobile ? 1 : 0);
-+                    }
-+                    RtLog("\n");
 +                }
 +                if (!covered) picks.push_back({d2, k, {pv[0], pv[1], pv[2]}});
 +            }
@@ -4411,13 +3673,7 @@ index d941071..ea8544e 100644
              s.lbuf[ring] = [s.device newBufferWithLength:size options:MTLResourceStorageModeShared];
              s.lbuf_bytes[ring] = s.lbuf[ring] ? size : 0;
              s.lbuf_used = 0;
-             if (!s.lbuf[ring]) {
-                 error = "no memory for the lights";
-+                stop(error);
-                 return false;
-             }
-         }
-@@ -5896,21 +8195,18 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -5896,21 +7712,18 @@ bool EndLights(const Frame& f, std::string& error) {
          const uint32_t w = uint32_t(depth.width), h = uint32_t(depth.height);
          const uint32_t rw = (w + s.shadow_scale - 1) / s.shadow_scale;
          const uint32_t rh = (h + s.shadow_scale - 1) / s.shadow_scale;
@@ -4446,15 +3702,7 @@ index d941071..ea8544e 100644
              s.tiles = [s.device newBufferWithLength:tiles_bytes options:MTLResourceStorageModePrivate];
              s.tiles_bytes = s.tiles ? tiles_bytes : 0;
          }
-@@ -5918,6 +8214,7 @@ bool EndLights(const Frame& f, std::string& error) {
-             CompositePipeline(s, s.seg_diffuse.pixelFormat, s.seg_specular.pixelFormat);
-         if (!s.ratio || !s.tiles || !composite) {
-             error = "no light shadow resources";
-+            stop(error);
-             return false;
-         }
-         FrameParams P{};
-@@ -5966,7 +8263,46 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -5966,7 +7779,46 @@ bool EndLights(const Frame& f, std::string& error) {
          L.pad3 = s.player_light;
          L.pad4 = s.motivated ? 1.0f : 0.0f;
          L.direct = direct ? 1u : 0u;
@@ -4463,7 +3711,7 @@ index d941071..ea8544e 100644
 +        // lights with) in BB_RT_LOOK=0 too. The normal rebuilt from depth turned sideways on every
 +        // few frames at edges (the camera's jitter moves the neighbours), the light then fell
 +        // behind the surface and the pixel counted as lit: shadows of grass, cages and books
-+        // blinked on and off (BB_RT_PICK: the same blocker every frame, normal -0.10 -0.05 -0.99
++        // blinked on and off (the same blocker every frame, normal -0.10 -0.05 -0.99
 +        // on three frames, -0.84 0.00 -0.54 on the fourth).
 +        {
 +            // Diagnostics: an input whose size is not the depth's falls back (the normal from depth:
@@ -4502,7 +3750,7 @@ index d941071..ea8544e 100644
          L.dl_spec = s.dl_spec;
          L.dl_wrap = s.dl_wrap;
          L.dl_clear = s.dl_clear;
-@@ -5977,17 +8313,17 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -5977,17 +7829,17 @@ bool EndLights(const Frame& f, std::string& error) {
              const float* iv = f.inv_view;
              {
                  const float* m2 = static_cast<const float*>(s.probe_buf.contents) + 1000;
@@ -4523,7 +3771,7 @@ index d941071..ea8544e 100644
                          "camera forward %+.3f %+.3f %+.3f; scene hit %.3f m, depth %.3f m (instance %.0f)\n",
                          m[8], m[0], m[4], m[1], m[2], m[3], m[5], m[6], m[7], iv[2], iv[6], iv[10], m[9], m[10], m[11]);
              {
-@@ -5996,18 +8332,18 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -5996,18 +7848,18 @@ bool EndLights(const Frame& f, std::string& error) {
                  const int count = int(static_cast<const float*>(s.probe_buf.contents)[1199]);
                  for (int j = 0; j < std::min(count, 8); ++j) {
                      const float* t = all + j * 72;
@@ -4547,7 +3795,7 @@ index d941071..ea8544e 100644
          }
          L.dl_clear_max = s.dl_clear_max;
          L.moon_max = s.moon_max;
-@@ -6054,6 +8390,7 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -6054,6 +7906,7 @@ bool EndLights(const Frame& f, std::string& error) {
              }
              if (!wl.empty()) {
                  if (!s.window_lights[ring]) {
@@ -4555,7 +3803,7 @@ index d941071..ea8544e 100644
                      s.window_lights[ring] = [s.device newBufferWithLength:16 * sizeof(WindowLightHost)
                                                                    options:MTLResourceStorageModeShared];
                  }
-@@ -6085,6 +8422,7 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -6085,6 +7938,7 @@ bool EndLights(const Frame& f, std::string& error) {
          s.prev_size[0] = float(w);
          s.prev_size[1] = float(h);
          s.ratio_history = f.camera_valid;
@@ -4563,7 +3811,7 @@ index d941071..ea8544e 100644
          const uint32_t base = (s.frame % SampleFrames) * SamplesPerFrame;
          const bool timing = s.timing;
          {
-@@ -6108,18 +8446,23 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -6108,18 +7962,23 @@ bool EndLights(const Frame& f, std::string& error) {
              [enc dispatchThreadgroups:MTLSizeMake(tiles_x, tiles_y, 1)
                  threadsPerThreadgroup:MTLSizeMake(TileSize, TileSize, 1)];
              [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -4589,53 +3837,7 @@ index d941071..ea8544e 100644
                  s.probe_buf = [s.device newBufferWithLength:8192 options:MTLResourceStorageModeShared];
                  std::memset(s.probe_buf.contents, 0, 8192);
              }
-@@ -6127,6 +8470,45 @@ bool EndLights(const Frame& f, std::string& error) {
-             [enc setTexture:s.moon_own_tex ? s.moon_own_tex : s.ratio atIndex:6];
-             [enc setTexture:L.has_extra ? s.gbuf_extra : s.ratio atIndex:7];
-             [enc setBuffer:L.window_count && s.window_lights[ring] ? s.window_lights[ring] : s.probe_buf offset:0 atIndex:11];
-+            {
-+                // BB_RT_PICK: the screen centre's record into this ring slot, from BB_RT_PICK s on.
-+                if (!s.pick_buf) {
-+                    s.pick_buf = [s.device newBufferWithLength:Ring * PickSlot * 4 options:MTLResourceStorageModeShared];
-+                    std::memset(s.pick_buf.contents, 0, Ring * PickSlot * 4);
-+                }
-+                uint32_t pk[4] = {0u, ~0u, ~0u, 0u};
-+                if (s.pick_at > 0.0f && s.pick_logged < s.pick_frames) {
-+                    int confirmed = 0;
-+                    const unsigned long long anchor = bbgpu_level_anchor_us(&confirmed);
-+                    timespec ts;
-+                    clock_gettime(CLOCK_MONOTONIC, &ts);
-+                    const double since = (double(ts.tv_sec) * 1e6 + ts.tv_nsec / 1e3 - double(anchor)) / 1e6;
-+                    if (since >= s.pick_at) {
-+                        // Search for a blinking pixel (mode 2) until one is found (this slot's
-+                        // frame is done), then record it every frame (mode 1).
-+                        auto* slots = static_cast<uint32_t*>(s.pick_buf.contents);
-+                        if (s.pick_x < 0) {
-+                            const uint32_t v = slots[ring * PickSlot + 248];
-+                            if (v != 0u) {
-+                                s.pick_x = int((v - 1u) & 0xFFFFu);
-+                                s.pick_y = int((v - 1u) >> 16);
-+                                for (uint32_t k = 0; k < Ring; ++k) slots[k * PickSlot + 248] = 0u;
-+                                RtLog("Ray tracing: pick: blinking pixel %d,%d (shadow grid %ux%u) found at frame %u, recorded from here\n",
-+                                      s.pick_x, s.pick_y, rw, rh, s.frame);
-+                            }
-+                        }
-+                        if (s.pick_x >= 0) {
-+                            pk[0] = 1u;
-+                            pk[1] = uint32_t(s.pick_x);
-+                            pk[2] = uint32_t(s.pick_y);
-+                        } else {
-+                            pk[0] = 2u;
-+                        }
-+                    }
-+                }
-+                [enc setBuffer:s.pick_buf offset:ring * PickSlot * 4 atIndex:12];
-+                [enc setBytes:pk length:sizeof(pk) atIndex:13];
-+            }
-             [enc setTexture:s.moonlit_tex atIndex:8];
-             s.moonlit_frame = s.frame;
-             for (id<MTLResource> r in s.scene_alpha) {
-@@ -6141,6 +8523,7 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -6141,6 +8000,7 @@ bool EndLights(const Frame& f, std::string& error) {
              [enc setBuffer:s.tiles offset:0 atIndex:3];
              [enc setBytes:&P length:sizeof(P) atIndex:4];
              if (!s.shadow_counts) {
@@ -4643,7 +3845,7 @@ index d941071..ea8544e 100644
                  s.shadow_counts = [s.device newBufferWithLength:32 * Ring options:MTLResourceStorageModeShared];
                  std::memset(s.shadow_counts.contents, 0, 32 * Ring);
              }
-@@ -6154,12 +8537,37 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -6154,12 +8014,37 @@ bool EndLights(const Frame& f, std::string& error) {
              }
              [enc setBuffer:s.shadow_counts offset:ring * 32 atIndex:5];
              [enc dispatchThreads:MTLSizeMake(rw, rh, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
@@ -4684,7 +3886,7 @@ index d941071..ea8544e 100644
                  ReflParams RP{};
                  std::copy(f.inv_view, f.inv_view + 12, RP.inv_view);
                  std::copy(L.prev_view, L.prev_view + 12, RP.prev_view);
-@@ -6175,6 +8583,7 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -6175,6 +8060,7 @@ bool EndLights(const Frame& f, std::string& error) {
                  RP.strength = s.refl_strength;
                  RP.frame = s.frame;
                  std::copy(L.to_scene, L.to_scene + 12, RP.to_scene);
@@ -4692,7 +3894,7 @@ index d941071..ea8544e 100644
                  GiParams G{};
                      G.moon_sin_min = s.moon_own ? std::sin(s.moon_elev * 3.14159265f / 180.0f) : 0.0f;
                      G.moon_azim = s.moon_own ? s.moon_azim * 3.14159265f / 180.0f : 0.0f;
-@@ -6206,11 +8615,13 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -6206,6 +8092,7 @@ bool EndLights(const Frame& f, std::string& error) {
                  [enc setBuffer:s.sky_acc offset:0 atIndex:8];
                  [enc dispatchThreads:MTLSizeMake(rw, rh, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
                  s.refl_history = true;
@@ -4700,14 +3902,7 @@ index d941071..ea8544e 100644
                  ++s.stat_refl_frames;
              }
              [enc endEncoding];
-         }
--        {
-+        if (debug_stop == 2) stop("BB_RT_DEBUG_STOP 2 (no composite)");
-+        if (debug_stop != 2) {
-             MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
-             id<MTLTexture> targets[2] = {s.seg_diffuse, s.seg_specular};
-             for (int i = 0; i < 2; ++i) {
-@@ -6240,13 +8651,14 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -6240,13 +8127,14 @@ bool EndLights(const Frame& f, std::string& error) {
                                                 (s.debug_mode >= 19 && s.debug_mode <= 26) || s.debug_mode == 33
                                             ? s.debug_mode : (s.refl_split ? 2 : 0))};
              [enc setFragmentTexture:do_refl ? s.refls[s.frame & 1] : s.ratio atIndex:6];
@@ -4723,7 +3918,7 @@ index d941071..ea8544e 100644
                  s.ncount = [s.device newBufferWithLength:(32 + 48 * 4) * 4 options:MTLResourceStorageModeShared];
                  std::memset(s.ncount.contents, 0, (32 + 48 * 4) * 4);
              }
-@@ -6260,26 +8672,113 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -6260,21 +8148,86 @@ bool EndLights(const Frame& f, std::string& error) {
          if (timing) {
              id<MTLCounterSampleBuffer> samples = s.samples;
              const double tick = s.tick_ns;
@@ -4757,24 +3952,6 @@ index d941071..ea8544e 100644
                  ++st.gpu_light_frames;
              }];
          }
-+        if (s.pick_at > 0.0f) {
-+            // BB_RT_PICK: this frame's lights for the per-light counts (world position as BB_RT_LIGHT_DUMP).
-+            auto& pl = s.pick_lights[ring];
-+            pl.clear();
-+            const float* iv = f.inv_view;
-+            for (const GpuLight& l : lights) {
-+                State::PickLight p{};
-+                const float* v = l.pos_k;
-+                for (int r = 0; r < 3; ++r) {
-+                    p.w[r] = iv[r * 4] * v[0] + iv[r * 4 + 1] * v[1] + iv[r * 4 + 2] * v[2] + iv[r * 4 + 3];
-+                    p.col[r] = l.col[r];
-+                }
-+                p.range = l.phys[2] > 0.0f ? 1.0f / std::sqrt(l.phys[2]) : -1.0f;
-+                p.lamp = l.lamp[0];
-+                p.kind = uint32_t(std::lround((l.col[3] - std::floor(l.col[3])) * 10.0f));
-+                pl.push_back(p);
-+            }
-+        }
 +        // BB_RT_HALO (the reference's AddGlowLights and BuildHalos): halo spots are the steady, warm
 +        // glow lamps seen in the last BB_RT_GLOW_KEEP frames within BB_RT_GLOW_DIST of the camera,
 +        // in view space; each takes its intensity from the nearest fixed flame light within
@@ -4833,16 +4010,7 @@ index d941071..ea8544e 100644
          s.dbg_light_offset = offset;
          s.dbg_light_count = light_count;
          s.lights_frame = s.frame;
-         s.dbg_ratio_valid = true;
-         s.stat_lights += light_count;
-+        if (run) {
-+            run->done = true;
-+            run->halos = s.halos_frame == s.frame ? uint32_t(s.halos.size()) : 0u;
-+        }
-         return true;
-     }
- }
-@@ -6334,6 +8833,6 @@ float Exposure() {
+@@ -6334,6 +8287,6 @@ float Exposure() {
      auto& s = BbRt::St();
      const bool paused = !s.paused.load();
      s.paused.store(paused);
