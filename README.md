@@ -313,7 +313,10 @@ rasterizer. Search the patch for `BB_RT_`.
 - **Rare GPU hang:** a GPU hang was seen twice in a menu that renders a small character
   preview. It has not been reproduced.
 - **Tested setup:** the MoltenVK renderer (`BB_METAL_FRAME=0`) and upscalers other than MetalFX
-  don't run ray tracing. It has been tested only at MetalFX's Native AA preset.
+  don't run ray tracing. Lower MetalFX presets (Quality and below) run all of it, the denoiser
+  (`BB_RT_DENOISE=1`) upscaling, only with **Advanced › Live resolution changes** on; without it
+  they keep the shadows, reflections and halos but lose the fog shafts, auto exposure and the
+  denoiser.
 - **Light table:** `gpu/shim/bbnr_rt_lights.inc` lists where the game's 80 light shaders keep
   their lights. `tools/rt_light_table.py` rebuilds it from a run with `BBNR_DUMP_SPIRV=<dir>`.
 

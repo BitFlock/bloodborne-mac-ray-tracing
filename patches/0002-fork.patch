@@ -23,7 +23,7 @@ index abfa3ff..831fff0 100644
              std::printf("Metal backend: failed to make a Metal command queue\n");
              frame_enabled = false;
 diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
-index 95f1cf0..53710ce 100644
+index 95f1cf0..8e39962 100644
 --- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
 +++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
 @@ -45,6 +45,7 @@
@@ -34,7 +34,30 @@ index 95f1cf0..53710ce 100644
  #include "video_core/renderer_vulkan/vk_timestamps.h"
  #include "video_core/texture_cache/image_view.h"
  #include "video_core/texture_cache/texture_cache.h"
-@@ -1801,6 +1802,12 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
+@@ -840,19 +841,15 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
+                                            target.info.size.height);
+                 }
+                 if (i == 3) {
+-                    BbRt::SetLightSetIds(MetalLayer::MetalImageTexture(
+-                        reinterpret_cast<void*>(static_cast<VkImage>(target.GetImage()))));
++                    BbRt::SetLightSetIds(RtTexture(cb_descs[i].first, RtUse::Drawn, &cb_descs[i].second.view_info));
+                 }
+                 if (i <= 1 || i == 4) { // normals (world, 2x - 1) and material (x gloss); 4 for debug views
+-                    BbRt::SetGBuffer(i, MetalLayer::MetalImageTexture(
+-                        reinterpret_cast<void*>(static_cast<VkImage>(target.GetImage()))));
++                    BbRt::SetGBuffer(i, RtTexture(cb_descs[i].first, RtUse::Drawn, &cb_descs[i].second.view_info));
+                 }
+                 if (!found && (format == VideoCore::Backend::Format::R8G8B8A8Srgb ||
+                                format == VideoCore::Backend::Format::B8G8R8A8Srgb)) {
+                     found = true;
+-                    BbRt::SetAlbedo(MetalLayer::MetalImageTexture(reinterpret_cast<void*>(
+-                                        static_cast<VkImage>(target.GetImage()))),
+-                                    true);
++                    BbRt::SetAlbedo(RtTexture(cb_descs[i].first, RtUse::Drawn, &cb_descs[i].second.view_info), true);
+                     if (!logged) formats += " (albedo)";
+                 }
+             }
+@@ -1801,6 +1798,12 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
      }
      const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline({}, prepared);
      const PreparedDraw* used_prepared = pipeline_cache.UsedPrepared();
@@ -47,7 +70,7 @@ index 95f1cf0..53710ce 100644
      if (prepared) {
          draw_prep->Count(pipeline != nullptr &&
                           prepared->state.load(std::memory_order_acquire) == PreparedDraw::Ready &&
-@@ -1879,7 +1886,40 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+@@ -1879,7 +1882,40 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
          FrameCapture::IsDisplayBuffer(regs.color_buffers[0].Address())) {
          scene_started = false;
          camera_motion->OnDisplayPass(cb_descs[0].first);
@@ -89,7 +112,7 @@ index 95f1cf0..53710ce 100644
          if (BbRt::Requested()) BbRt::FrameStart(); // bloodborne-mac-rt: the next frame's draws
          if (upscaler->OnFrameStart()) {
              // bbport: the upscaler switched on or off, or its size changed (rare): no frame
-@@ -1962,6 +2002,14 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+@@ -1962,6 +1998,14 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
          return;
      }
  #if BB_METAL_BACKEND
@@ -104,7 +127,31 @@ index 95f1cf0..53710ce 100644
      if (rt_light_shader) {
          BbRt::AddLights(static_cast<const BbRt::LightShader*>(rt_light_shader), rt_light_data.data(),
                          rt_light_bytes.data());
-@@ -2302,6 +2350,12 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
+@@ -1986,8 +2030,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+             std::printf("Ray tracing: light shader %016llx textures:%s\n", (unsigned long long)rt_light_ps, list.c_str());
+         }
+         if (slot >= 0 && slot < 8 && rt_light_img_id[slot]) {
+-            BbRt::SetLightNormal(MetalLayer::MetalImageTexture(reinterpret_cast<void*>(
+-                static_cast<VkImage>(texture_cache.GetImage(rt_light_img_id[slot]).GetImage()))));
++            // Read, not Sampled: the sampled proxy is given only while it counts as current, and
++            // the normal came at full size beside a 1280x720 depth (the light fell back to the
++            // depth's face normals: faceted stones at the Quality preset).
++            BbRt::SetLightNormal(RtTexture(rt_light_img_id[slot], RtUse::Read));
+         }
+         rt_light_img_id.fill({});
+     }
+@@ -1996,9 +2042,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+         rt_fog_buffer = nullptr;
+     }
+     if (rt_dir_buffer) {
+-        void* mask = rt_moon_mask_id ? MetalLayer::MetalImageTexture(reinterpret_cast<void*>(
+-                                           static_cast<VkImage>(texture_cache.GetImage(rt_moon_mask_id).GetImage())))
+-                                     : nullptr;
++        void* mask = rt_moon_mask_id ? RtTexture(rt_moon_mask_id, RtUse::Read) : nullptr;
+         BbRt::AddLightSets(rt_dir_buffer, rt_dir_offset, rt_dir_bytes, mask);
+         rt_dir_buffer = nullptr;
+         rt_dir_sets = -1;
+@@ -2302,6 +2346,12 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
  void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_indexed,
                                      const IndirectDraw& indirect) {
      buffer_cache.NewPacket();
@@ -117,7 +164,7 @@ index 95f1cf0..53710ce 100644
      if (FrameCapture::Active()) {
          FrameCapture::BeginCommand("draw_indirect", device.CurrentTick(),
                                     device.CompletedTick());
-@@ -2443,6 +2497,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
+@@ -2443,6 +2493,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
              std::printf("Ray tracing: light run ends at dispatch cs %016llx\n",
                          (unsigned long long)pipeline->GetStage(Shader::SwStage::Compute).pgm_hash);
          }
@@ -125,15 +172,18 @@ index 95f1cf0..53710ce 100644
          RtLightsClose();
      }
  #endif
-@@ -3866,6 +3921,7 @@ void TraceShaderBinding(const Shader::Info& stage, VAddr addr, u64 size, bool wr
+@@ -3865,7 +3916,10 @@ void TraceShaderBinding(const Shader::Info& stage, VAddr addr, u64 size, bool wr
+ 
  #if BB_METAL_BACKEND
  extern "C" unsigned long long bbgpu_level_anchor_us(int* confirmed);
++static std::pair<u32, u32> RtSize(const SceneTargets* targets, const VideoCore::Image& image);
++
  void Rasterizer::RtLightsBeforeDraw(const GraphicsPipeline* pipeline) {
 +    if (rt_halo_pending) RtHalosAfterComposite(); // the light composite was the last draw
      rt_fog_ps = 0;
      rt_fog_buffer = nullptr;
      rt_light_shader = nullptr;
-@@ -3883,6 +3939,19 @@ void Rasterizer::RtLightsBeforeDraw(const GraphicsPipeline* pipeline) {
+@@ -3883,6 +3937,19 @@ void Rasterizer::RtLightsBeforeDraw(const GraphicsPipeline* pipeline) {
      rt_dir_sets = -1;
      rt_dir_buffer = nullptr;
      const VideoCore::ImageId target = cb_descs[0].first;
@@ -153,7 +203,7 @@ index 95f1cf0..53710ce 100644
      {
          // BB_RT_DRAW_LOG=<seconds>: from then, the draws of one frame's light pass and the 40 after
          // it (pixel shader, targets, whether they are the light targets), once.
-@@ -3916,11 +3985,23 @@ void Rasterizer::RtLightsBeforeDraw(const GraphicsPipeline* pipeline) {
+@@ -3916,28 +3983,37 @@ void Rasterizer::RtLightsBeforeDraw(const GraphicsPipeline* pipeline) {
                          (unsigned long long)(ps ? ps->pgm_hash : 0),
                          shader ? "other targets" : "not a light shader");
          }
@@ -170,14 +220,25 @@ index 95f1cf0..53710ce 100644
      if ((!shader && !directional) || !target || !cb_descs[1].first || !db_desc.first) return;
      if (!rt_lights_open) {
          if (!BbRt::Ready(MetalLayer::MtlDevice())) return;
+-        const auto texture = [this](VideoCore::ImageId id) {
 +        // Not hooked (BB_RT_SHADOWS=0): no command buffer of its own for each light draw. Each one
 +        // took a Metal command buffer that the queue counts until it is done, and the 64th waited
 +        // for the queue forever: the frame never went out.
 +        if (!BbRt::LightsWanted()) return;
-         const auto texture = [this](VideoCore::ImageId id) {
++        // The light targets as the game draws them (their proxies with a reduced scene).
++        const auto texture = [this](VideoCore::ImageId id, const VideoCore::ImageViewInfo& info) {
              auto& image = texture_cache.GetImage(id);
              runtime.ResolvePendingClear(&image, Runtime::ClearResolveReason::Copy);
-@@ -3934,10 +4015,7 @@ void Rasterizer::RtLightsBeforeDraw(const GraphicsPipeline* pipeline) {
+-            return MetalLayer::MetalImageTexture(
+-                reinterpret_cast<void*>(static_cast<VkImage>(image.GetImage())));
++            return RtTexture(id, RtUse::Drawn, &info);
+         };
+         scheduler.EndRendering();
+-        void* diffuse = texture(target);
+-        void* specular = texture(cb_descs[1].first);
++        void* diffuse = texture(target, cb_descs[0].second.view_info);
++        void* specular = texture(cb_descs[1].first, cb_descs[1].second.view_info);
+         auto cmd = scheduler.CommandBuffer();
          std::string error;
          if (!BbRt::BeginLights(MetalLayer::MetalCommandBuffer(static_cast<VkCommandBuffer>(cmd)),
                                 diffuse, specular, error)) {
@@ -189,7 +250,7 @@ index 95f1cf0..53710ce 100644
              return;
          }
          rt_lights_open = true;
-@@ -3959,6 +4037,7 @@ void Rasterizer::RtLightsBeforeDraw(const GraphicsPipeline* pipeline) {
+@@ -3959,6 +4035,7 @@ void Rasterizer::RtLightsBeforeDraw(const GraphicsPipeline* pipeline) {
          BbRt::BeginLocalLights(MetalLayer::MetalCommandBuffer(static_cast<VkCommandBuffer>(cmd)), error);
      }
      rt_run_local = true;
@@ -197,12 +258,70 @@ index 95f1cf0..53710ce 100644
      rt_light_shader = shader;
      rt_light_data.fill(nullptr);
      rt_light_bytes.fill(0);
-@@ -4060,8 +4139,128 @@ void Rasterizer::RtLightsClose() {
+@@ -4038,13 +4115,13 @@ void Rasterizer::RtLightsClose() {
+     BbRt::Frame frame{
+         .command_buffer = MetalLayer::MetalCommandBuffer(static_cast<VkCommandBuffer>(cmd)),
+         .scene = nullptr,
+-        .depth = MetalLayer::MetalImageTexture(reinterpret_cast<void*>(static_cast<VkImage>(depth.GetImage()))),
++        .depth = RtTexture(rt_light_depth, RtUse::Read),
+         .motion = nullptr,
+         .positions = positions,
+         .positions_offset = positions_offset,
+         .positions_count = ObjectMotion::PositionsCount(),
+-        .width = depth.info.size.width,
+-        .height = depth.info.size.height,
++        .width = RtSize(scene_targets.get(), depth).first,
++        .height = RtSize(scene_targets.get(), depth).second,
+         .proj = {proj[0], proj[1], proj[2], proj[3]},
+         .jitter = {jitter[0], jitter[1]},
+         .reset = false,
+@@ -4060,8 +4137,169 @@ void Rasterizer::RtLightsClose() {
      }
      std::string error;
      if (!BbRt::EndLights(frame, error) && !error.empty()) {
 +        BbRt::Note(("light shadows skipped: " + error).c_str());
 +    }
++}
++
++// The Metal texture of `id` as this frame renders it. With a reduced scene (live resolution
++// changes, a preset below Native AA) a scene target is drawn into its proxy: the proxy, in the use
++// asked (Drawn: the game draws into it, as its own attachment use; Read: our passes read it, as
++// the upscaler's inputs; Sampled: the proxy only while it holds the current content). Else, and
++// for images that are no scene target, the image itself, as before.
++// The size RtTexture's texture has: the proxy's with a reduced scene.
++static std::pair<u32, u32> RtSize(const SceneTargets* targets, const VideoCore::Image& image) {
++    if (targets && targets->Reduced() && targets->Eligible(image)) {
++        const auto size = targets->ProxySize(image);
++        return {size.width, size.height};
++    }
++    return {image.info.size.width, image.info.size.height};
++}
++
++void* Rasterizer::RtTexture(VideoCore::ImageId id, RtUse use, const VideoCore::ImageViewInfo* view) {
++    auto& image = texture_cache.GetImage(id);
++    void* own = MetalLayer::MetalImageTexture(reinterpret_cast<void*>(static_cast<VkImage>(image.GetImage())));
++    if (!scene_targets || !scene_targets->Reduced() || !scene_targets->Eligible(image)) {
++        return own;
++    }
++    VideoCore::ImageViewInfo info;
++    if (view) {
++        info = *view;
++    } else {
++        info.format = image.info.pixel_format;
++    }
++    u64 native = 0;
++    switch (use) {
++    case RtUse::Drawn:
++        native = scene_targets->Attachment(id, info).image;
++        break;
++    case RtUse::Read:
++        native = scene_targets->Read(id, info).image;
++        break;
++    case RtUse::Sampled:
++        if (const auto proxy = scene_targets->SampleProxy(image, info)) native = proxy->image;
++        break;
++    }
++    return native ? MetalLayer::MetalImageTexture(reinterpret_cast<void*>(static_cast<uintptr_t>(native))) : own;
 +}
 +
 +// BB_RT_HALO: a draw of the lit lamp glass (BbRt::GlowShader): its vertices' world positions
@@ -304,14 +423,14 @@ index 95f1cf0..53710ce 100644
 +    const auto jitter = upscaler->Jitter();
 +    BbRt::Frame frame{
 +        .command_buffer = MetalLayer::MetalCommandBuffer(static_cast<VkCommandBuffer>(cmd)),
-+        .scene = MetalLayer::MetalImageTexture(reinterpret_cast<void*>(static_cast<VkImage>(image.GetImage()))),
-+        .depth = MetalLayer::MetalImageTexture(reinterpret_cast<void*>(static_cast<VkImage>(depth.GetImage()))),
++        .scene = RtTexture(target, RtUse::Drawn),
++        .depth = RtTexture(depth_id, RtUse::Read),
 +        .motion = nullptr,
 +        .positions = nullptr,
 +        .positions_offset = 0,
 +        .positions_count = 0,
-+        .width = image.info.size.width,
-+        .height = image.info.size.height,
++        .width = RtSize(scene_targets.get(), image).first,
++        .height = RtSize(scene_targets.get(), image).second,
 +        .proj = {proj[0], proj[1], proj[2], proj[3]},
 +        .jitter = {jitter[0], jitter[1]},
 +        .reset = false,
@@ -327,15 +446,64 @@ index 95f1cf0..53710ce 100644
      }
  }
  #endif
-@@ -4829,6 +5028,18 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
-             ++proxy_samples;
-             continue;
-         }
+@@ -4569,6 +4807,24 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
+                 }
+             }
+ 
++#if BB_METAL_BACKEND
++            // bloodborne-mac-rt: the textures ray tracing reads, noted before the proxy branch
++            // below returns (with a reduced scene the light shaders' normal and moon mask, and
++            // proxied alpha textures, went unnoted: the light pass kept a stale full-size normal).
++            if (stage.sw_stage == Shader::SwStage::Fragment && stage.rt_alpha_image >= 0 &&
++                s64(binding_index) == rt_alpha_binding && !is_storage) {
++                rt_alpha_image_id = image_id;
++            }
++            if (s64(binding_index) == rt_moon_mask_binding && !is_storage) {
++                rt_moon_mask_id = image_id;
++            }
++            if (s64(binding_index) == rt_albedo_binding && !is_storage) {
++                rt_albedo_image_id = image_id;
++            }
++            for (u32 k = 0; k < 8; ++k) {
++                if (s64(binding_index) == rt_light_img_binding[k] && !is_storage) rt_light_img_id[k] = image_id;
++            }
++#endif
+             // bbport: a proxied scene image sampled with normalized coordinates reads the proxy:
+             // no resample to the native size (the native image is not touched).
+             if (binding_proxy_ok[binding_index] && !is_storage && !binding.force_general &&
+@@ -4602,22 +4858,6 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
+             if (FrameCapture::Active()) {
+                 FrameCapture::Sampled(image.info, is_storage);
+             }
+-#if BB_METAL_BACKEND
+-            // bloodborne-mac-rt: the texture the pixel shader's discard tests (rays' alpha test).
+-            if (stage.sw_stage == Shader::SwStage::Fragment && stage.rt_alpha_image >= 0 &&
+-                s64(binding_index) == rt_alpha_binding && !is_storage) {
+-                rt_alpha_image_id = image_id;
+-            }
+-            if (s64(binding_index) == rt_moon_mask_binding && !is_storage) {
+-                rt_moon_mask_id = image_id;
+-            }
+-            if (s64(binding_index) == rt_albedo_binding && !is_storage) {
+-                rt_albedo_image_id = image_id;
+-            }
+-            for (u32 k = 0; k < 8; ++k) {
+-                if (s64(binding_index) == rt_light_img_binding[k] && !is_storage) rt_light_img_id[k] = image_id;
+-            }
+-#endif
+ 
+             u64 view = image_view.Native();
+             u32 layout = runtime.BindingLayout(image);
+@@ -4822,6 +5062,19 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
+         image.binding.is_bound = 1u;
+         bound_images.emplace_back(entry.id);
+         image.usage.texture = 1u;
 +#if BB_METAL_BACKEND
 +        // bloodborne-mac-rt: the textures ray tracing reads, as BindTextures notes them (a set holds
 +        // one binding per image): without this, a draw bound from its memoized set had no alpha
 +        // texture that frame, its rays lost the alpha test (mask 2, out of the light shadows) and
 +        // its shadow blinked; the light shaders' normal and moon mask went missing the same way.
++        // Before the proxy branch, which returns (a reduced scene samples the proxies).
 +        if (stage.sw_stage == Shader::SwStage::Fragment) {
 +            if (s32(i) == stage.rt_alpha_image) rt_alpha_image_id = entry.id;
 +            if (s32(i) == stage.rt_albedo_image) rt_albedo_image_id = entry.id;
@@ -343,11 +511,11 @@ index 95f1cf0..53710ce 100644
 +            if (rt_light_shader && i < 8 && stage.pgm_hash == rt_light_ps) rt_light_img_id[i] = entry.id;
 +        }
 +#endif
-         barrier |= runtime.Transit(&image, ImageAccess::Sampled, entry.range);
-         image_infos.push_back({.view = entry.view, .layout = runtime.BindingLayout(image)});
-     }
+         if (entry.proxy) {
+             image_infos.push_back(
+                 {.view = entry.view,
 diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
-index 24b8c58..c2abce0 100644
+index 24b8c58..0b99f04 100644
 --- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
 +++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
 @@ -3,6 +3,10 @@
@@ -361,7 +529,7 @@ index 24b8c58..c2abce0 100644
  #include <chrono>
  #include <condition_variable>
  #include <deque>
-@@ -488,6 +492,10 @@ private:
+@@ -488,6 +492,15 @@ private:
      // its pixel shader's buffers as bound (BindBuffers); the run's end shadows what it added.
      void RtLightsBeforeDraw(const GraphicsPipeline* pipeline);
      void RtLightsClose();
@@ -369,10 +537,15 @@ index 24b8c58..c2abce0 100644
 +    // halos drawn into the light composite's target at the next draw.
 +    void CaptureGlow(const GraphicsPipeline* pipeline, bool is_indexed, u32 index_offset);
 +    void RtHalosAfterComposite();
++    // bloodborne-mac-rt: the Metal texture of a scene image as this frame renders it: with live
++    // resolution changes at a reduced preset the game draws the scene into smaller proxies, and the
++    // full-size image is stale (our light composite went there and was never seen).
++    enum class RtUse { Drawn, Read, Sampled };
++    void* RtTexture(VideoCore::ImageId id, RtUse use, const VideoCore::ImageViewInfo* view = nullptr);
      void RtProbeConstants(const Shader::Info& stage, u32 buffer_index, u8* data, u64 bytes, bool ring);
      const void* rt_light_shader = nullptr; ///< this draw's BbRt::LightShader
      u64 rt_light_ps = 0;
-@@ -506,6 +514,19 @@ private:
+@@ -506,6 +519,19 @@ private:
      VideoCore::ImageId rt_albedo_image_id{}; ///< the texture that feeds this draw's albedo target
      std::array<VideoCore::ImageId, 8> rt_light_img_id{}; ///< a local light draw's textures (0: normals)
      u64 rt_fog_ps = 0;               ///< the light composite (fog) draw: its fog sets (buffer 0)
@@ -392,6 +565,22 @@ index 24b8c58..c2abce0 100644
      void* rt_fog_buffer = nullptr;
      u64 rt_fog_offset = 0, rt_fog_bytes = 0;
      /// bbport: stand-ins for null descriptors when the driver has none (MoltenVK), else null.
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_scene_resolution.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_scene_resolution.cpp
+index a98e257..e05247e 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_scene_resolution.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_scene_resolution.cpp
+@@ -194,6 +194,11 @@ SceneTargets::Entry& SceneTargets::Get(VideoCore::ImageId id, u32 level) {
+         entry->uid = original.image_uid;
+         entry->level = level;
+         entry->desc = original.backing->desc;
++        // bloodborne-mac-rt: every use the image may have (Runtime::UpgradeUsage), not only those
++        // its backing has now. Ray tracing writes the scene colour as a storage image, and the
++        // upscaler gives the native image that use only on its first run: a proxy made before it
++        // (a reduced preset from the start) had none and came out black until a preset change.
++        original.AllowedUsage(entry->desc);
+         const auto proxy = ProxySize(original, level);
+         entry->desc.width = proxy.width;
+         entry->desc.height = proxy.height;
 diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_temporal_upscaler.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_temporal_upscaler.cpp
 index 6542cc9..960866c 100644
 --- a/gpu/shadps4/video_core/renderer_vulkan/vk_temporal_upscaler.cpp
@@ -454,7 +643,7 @@ index 4e0c546..5ef87cf 100644
  struct LightShader;
  const LightShader* FindLightShader(uint64_t ps_hash);
 diff --git a/gpu/shim/bbnr_rt.mm b/gpu/shim/bbnr_rt.mm
-index d941071..b6b77a2 100644
+index d941071..ea8544e 100644
 --- a/gpu/shim/bbnr_rt.mm
 +++ b/gpu/shim/bbnr_rt.mm
 @@ -10,10 +10,12 @@
@@ -4029,7 +4218,8 @@ index d941071..b6b77a2 100644
                          const float al = std::sqrt(aw[0] * aw[0] + aw[1] * aw[1] + aw[2] * aw[2]);
 -                        if (al > 0.0f) std::printf("  axis %+.2f %+.2f %+.2f", aw[0] / al, aw[1] / al, aw[2] / al);
 +                        if (al > 0.0f) RtLog("  axis %+.2f %+.2f %+.2f", aw[0] / al, aw[1] / al, aw[2] / al);
-+                    }
+                     }
+-                    std::printf("\n");
 +                    RtLog("\n");
 +                }
 +            }
@@ -4109,8 +4299,7 @@ index d941071..b6b77a2 100644
 +                            td = dd;
 +                            nt = &lt;
 +                        }
-                     }
--                    std::printf("\n");
++                    }
 +                    RtLog("Ray tracing: glow spot frame %u at %.2f %.2f %.2f, %.1f m away, %u hits, drift %.3f, colour %.3f %.3f %.3f "
 +                          "(last %.3f %.3f %.3f)%s",
 +                          s.frame, g.world[0], g.world[1], g.world[2], std::sqrt(d2), g.hits, g.drift, g.color[0], g.color[1],
@@ -4265,7 +4454,7 @@ index d941071..b6b77a2 100644
              return false;
          }
          FrameParams P{};
-@@ -5966,7 +8263,30 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -5966,7 +8263,46 @@ bool EndLights(const Frame& f, std::string& error) {
          L.pad3 = s.player_light;
          L.pad4 = s.motivated ? 1.0f : 0.0f;
          L.direct = direct ? 1u : 0u;
@@ -4276,6 +4465,22 @@ index d941071..b6b77a2 100644
 +        // behind the surface and the pixel counted as lit: shadows of grass, cages and books
 +        // blinked on and off (BB_RT_PICK: the same blocker every frame, normal -0.10 -0.05 -0.99
 +        // on three frames, -0.84 0.00 -0.54 on the fourth).
++        {
++            // Diagnostics: an input whose size is not the depth's falls back (the normal from depth:
++            // faceted light) or goes unused. Each with its size, when one differs.
++            const auto sz = [](id<MTLTexture> t) {
++                return t ? std::to_string(t.width) + "x" + std::to_string(t.height) : std::string("none");
++            };
++            const auto off = [&](id<MTLTexture> t) { return t && (t.width != depth.width || t.height != depth.height); };
++            if (off(s.seg_diffuse) || off(s.gbuf[0]) || off(s.gbuf[1]) || off(s.set_ids) || off(s.gbuf_extra) ||
++                off(s.moon_mask) || off(s.albedo)) {
++                const std::string line = "input sizes: depth " + sz(depth) + ", light targets " + sz(s.seg_diffuse) +
++                                         ", normal " + sz(s.gbuf[0]) + ", material " + sz(s.gbuf[1]) + ", set ids " +
++                                         sz(s.set_ids) + ", baked " + sz(s.gbuf_extra) + ", moon mask " + sz(s.moon_mask) +
++                                         ", albedo " + sz(s.albedo);
++                NoteLine(s, line);
++            }
++        }
 +        const bool gnormal = s.shadow_gnormal && s.gbuf[0] && s.gbuf[0].width == depth.width &&
 +                             s.gbuf[0].height == depth.height;
 +        L.has_gnormal = direct ? (s.compare ? 2u : 1u) : (gnormal ? 1u : 0u);
@@ -4297,7 +4502,7 @@ index d941071..b6b77a2 100644
          L.dl_spec = s.dl_spec;
          L.dl_wrap = s.dl_wrap;
          L.dl_clear = s.dl_clear;
-@@ -5977,17 +8297,17 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -5977,17 +8313,17 @@ bool EndLights(const Frame& f, std::string& error) {
              const float* iv = f.inv_view;
              {
                  const float* m2 = static_cast<const float*>(s.probe_buf.contents) + 1000;
@@ -4318,7 +4523,7 @@ index d941071..b6b77a2 100644
                          "camera forward %+.3f %+.3f %+.3f; scene hit %.3f m, depth %.3f m (instance %.0f)\n",
                          m[8], m[0], m[4], m[1], m[2], m[3], m[5], m[6], m[7], iv[2], iv[6], iv[10], m[9], m[10], m[11]);
              {
-@@ -5996,18 +8316,18 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -5996,18 +8332,18 @@ bool EndLights(const Frame& f, std::string& error) {
                  const int count = int(static_cast<const float*>(s.probe_buf.contents)[1199]);
                  for (int j = 0; j < std::min(count, 8); ++j) {
                      const float* t = all + j * 72;
@@ -4342,7 +4547,7 @@ index d941071..b6b77a2 100644
          }
          L.dl_clear_max = s.dl_clear_max;
          L.moon_max = s.moon_max;
-@@ -6054,6 +8374,7 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -6054,6 +8390,7 @@ bool EndLights(const Frame& f, std::string& error) {
              }
              if (!wl.empty()) {
                  if (!s.window_lights[ring]) {
@@ -4350,7 +4555,7 @@ index d941071..b6b77a2 100644
                      s.window_lights[ring] = [s.device newBufferWithLength:16 * sizeof(WindowLightHost)
                                                                    options:MTLResourceStorageModeShared];
                  }
-@@ -6085,6 +8406,7 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -6085,6 +8422,7 @@ bool EndLights(const Frame& f, std::string& error) {
          s.prev_size[0] = float(w);
          s.prev_size[1] = float(h);
          s.ratio_history = f.camera_valid;
@@ -4358,7 +4563,7 @@ index d941071..b6b77a2 100644
          const uint32_t base = (s.frame % SampleFrames) * SamplesPerFrame;
          const bool timing = s.timing;
          {
-@@ -6108,18 +8430,23 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -6108,18 +8446,23 @@ bool EndLights(const Frame& f, std::string& error) {
              [enc dispatchThreadgroups:MTLSizeMake(tiles_x, tiles_y, 1)
                  threadsPerThreadgroup:MTLSizeMake(TileSize, TileSize, 1)];
              [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -4384,7 +4589,7 @@ index d941071..b6b77a2 100644
                  s.probe_buf = [s.device newBufferWithLength:8192 options:MTLResourceStorageModeShared];
                  std::memset(s.probe_buf.contents, 0, 8192);
              }
-@@ -6127,6 +8454,45 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -6127,6 +8470,45 @@ bool EndLights(const Frame& f, std::string& error) {
              [enc setTexture:s.moon_own_tex ? s.moon_own_tex : s.ratio atIndex:6];
              [enc setTexture:L.has_extra ? s.gbuf_extra : s.ratio atIndex:7];
              [enc setBuffer:L.window_count && s.window_lights[ring] ? s.window_lights[ring] : s.probe_buf offset:0 atIndex:11];
@@ -4430,7 +4635,7 @@ index d941071..b6b77a2 100644
              [enc setTexture:s.moonlit_tex atIndex:8];
              s.moonlit_frame = s.frame;
              for (id<MTLResource> r in s.scene_alpha) {
-@@ -6141,6 +8507,7 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -6141,6 +8523,7 @@ bool EndLights(const Frame& f, std::string& error) {
              [enc setBuffer:s.tiles offset:0 atIndex:3];
              [enc setBytes:&P length:sizeof(P) atIndex:4];
              if (!s.shadow_counts) {
@@ -4438,7 +4643,7 @@ index d941071..b6b77a2 100644
                  s.shadow_counts = [s.device newBufferWithLength:32 * Ring options:MTLResourceStorageModeShared];
                  std::memset(s.shadow_counts.contents, 0, 32 * Ring);
              }
-@@ -6154,12 +8521,37 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -6154,12 +8537,37 @@ bool EndLights(const Frame& f, std::string& error) {
              }
              [enc setBuffer:s.shadow_counts offset:ring * 32 atIndex:5];
              [enc dispatchThreads:MTLSizeMake(rw, rh, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
@@ -4479,7 +4684,7 @@ index d941071..b6b77a2 100644
                  ReflParams RP{};
                  std::copy(f.inv_view, f.inv_view + 12, RP.inv_view);
                  std::copy(L.prev_view, L.prev_view + 12, RP.prev_view);
-@@ -6175,6 +8567,7 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -6175,6 +8583,7 @@ bool EndLights(const Frame& f, std::string& error) {
                  RP.strength = s.refl_strength;
                  RP.frame = s.frame;
                  std::copy(L.to_scene, L.to_scene + 12, RP.to_scene);
@@ -4487,7 +4692,7 @@ index d941071..b6b77a2 100644
                  GiParams G{};
                      G.moon_sin_min = s.moon_own ? std::sin(s.moon_elev * 3.14159265f / 180.0f) : 0.0f;
                      G.moon_azim = s.moon_own ? s.moon_azim * 3.14159265f / 180.0f : 0.0f;
-@@ -6206,11 +8599,13 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -6206,11 +8615,13 @@ bool EndLights(const Frame& f, std::string& error) {
                  [enc setBuffer:s.sky_acc offset:0 atIndex:8];
                  [enc dispatchThreads:MTLSizeMake(rw, rh, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
                  s.refl_history = true;
@@ -4502,7 +4707,7 @@ index d941071..b6b77a2 100644
              MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
              id<MTLTexture> targets[2] = {s.seg_diffuse, s.seg_specular};
              for (int i = 0; i < 2; ++i) {
-@@ -6240,13 +8635,14 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -6240,13 +8651,14 @@ bool EndLights(const Frame& f, std::string& error) {
                                                 (s.debug_mode >= 19 && s.debug_mode <= 26) || s.debug_mode == 33
                                             ? s.debug_mode : (s.refl_split ? 2 : 0))};
              [enc setFragmentTexture:do_refl ? s.refls[s.frame & 1] : s.ratio atIndex:6];
@@ -4518,7 +4723,7 @@ index d941071..b6b77a2 100644
                  s.ncount = [s.device newBufferWithLength:(32 + 48 * 4) * 4 options:MTLResourceStorageModeShared];
                  std::memset(s.ncount.contents, 0, (32 + 48 * 4) * 4);
              }
-@@ -6260,26 +8656,113 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -6260,26 +8672,113 @@ bool EndLights(const Frame& f, std::string& error) {
          if (timing) {
              id<MTLCounterSampleBuffer> samples = s.samples;
              const double tick = s.tick_ns;
@@ -4637,7 +4842,7 @@ index d941071..b6b77a2 100644
          return true;
      }
  }
-@@ -6334,6 +8817,6 @@ float Exposure() {
+@@ -6334,6 +8833,6 @@ float Exposure() {
      auto& s = BbRt::St();
      const bool paused = !s.paused.load();
      s.paused.store(paused);
