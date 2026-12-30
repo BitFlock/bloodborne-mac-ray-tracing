@@ -23,7 +23,7 @@ index abfa3ff..831fff0 100644
              std::printf("Metal backend: failed to make a Metal command queue\n");
              frame_enabled = false;
 diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
-index 95f1cf0..990836e 100644
+index 95f1cf0..564c654 100644
 --- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
 +++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
 @@ -840,19 +840,15 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
@@ -72,16 +72,18 @@ index 95f1cf0..990836e 100644
      if (rt_light_shader) {
          BbRt::AddLights(static_cast<const BbRt::LightShader*>(rt_light_shader), rt_light_data.data(),
                          rt_light_bytes.data());
-@@ -1986,8 +1991,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+@@ -1985,9 +1990,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+             }
              std::printf("Ray tracing: light shader %016llx textures:%s\n", (unsigned long long)rt_light_ps, list.c_str());
          }
-         if (slot >= 0 && slot < 8 && rt_light_img_id[slot]) {
+-        if (slot >= 0 && slot < 8 && rt_light_img_id[slot]) {
 -            BbRt::SetLightNormal(MetalLayer::MetalImageTexture(reinterpret_cast<void*>(
 -                static_cast<VkImage>(texture_cache.GetImage(rt_light_img_id[slot]).GetImage()))));
-+            // Read, not Sampled: the sampled proxy is given only while it counts as current, and
-+            // the normal came at full size beside a 1280x720 depth (the light fell back to the
-+            // depth's face normals: faceted stones at the Quality preset).
-+            BbRt::SetLightNormal(RtTexture(rt_light_img_id[slot], RtUse::Read));
++        // Until this frame's light pass has taken its normal: a light draw comes a hundred times
++        // and more a frame, and with a reduced scene each fetch of the proxy can change its state
++        // between two light draws.
++        if (slot >= 0 && slot < 8 && rt_light_img_id[slot] && BbRt::NormalWanted()) {
++            BbRt::SetLightNormal(RtTexture(rt_light_img_id[slot], RtUse::Sampled));
          }
          rt_light_img_id.fill({});
      }
@@ -92,7 +94,7 @@ index 95f1cf0..990836e 100644
 -        void* mask = rt_moon_mask_id ? MetalLayer::MetalImageTexture(reinterpret_cast<void*>(
 -                                           static_cast<VkImage>(texture_cache.GetImage(rt_moon_mask_id).GetImage())))
 -                                     : nullptr;
-+        void* mask = rt_moon_mask_id ? RtTexture(rt_moon_mask_id, RtUse::Read) : nullptr;
++        void* mask = rt_moon_mask_id ? RtTexture(rt_moon_mask_id, RtUse::Sampled) : nullptr;
          BbRt::AddLightSets(rt_dir_buffer, rt_dir_offset, rt_dir_bytes, mask);
          rt_dir_buffer = nullptr;
          rt_dir_sets = -1;
@@ -167,7 +169,7 @@ index 95f1cf0..990836e 100644
          .proj = {proj[0], proj[1], proj[2], proj[3]},
          .jitter = {jitter[0], jitter[1]},
          .reset = false,
-@@ -4060,8 +4075,169 @@ void Rasterizer::RtLightsClose() {
+@@ -4060,8 +4075,175 @@ void Rasterizer::RtLightsClose() {
      }
      std::string error;
      if (!BbRt::EndLights(frame, error) && !error.empty()) {
@@ -210,7 +212,13 @@ index 95f1cf0..990836e 100644
 +        native = scene_targets->Read(id, info).image;
 +        break;
 +    case RtUse::Sampled:
-+        if (const auto proxy = scene_targets->SampleProxy(image, info)) native = proxy->image;
++        // As the game's shader samples it (no state change when it does); Read when the proxy is
++        // not current (Read brings it up to date).
++        if (const auto proxy = scene_targets->SampleProxy(image, info)) {
++            native = proxy->image;
++        } else {
++            native = scene_targets->Read(id, info).image;
++        }
 +        break;
 +    }
 +    return native ? MetalLayer::MetalImageTexture(reinterpret_cast<void*>(static_cast<uintptr_t>(native))) : own;
@@ -338,7 +346,7 @@ index 95f1cf0..990836e 100644
      }
  }
  #endif
-@@ -4569,6 +4745,24 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
+@@ -4569,6 +4751,24 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                  }
              }
  
@@ -363,7 +371,7 @@ index 95f1cf0..990836e 100644
              // bbport: a proxied scene image sampled with normalized coordinates reads the proxy:
              // no resample to the native size (the native image is not touched).
              if (binding_proxy_ok[binding_index] && !is_storage && !binding.force_general &&
-@@ -4602,22 +4796,6 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
+@@ -4602,22 +4802,6 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
              if (FrameCapture::Active()) {
                  FrameCapture::Sampled(image.info, is_storage);
              }
@@ -386,7 +394,7 @@ index 95f1cf0..990836e 100644
  
              u64 view = image_view.Native();
              u32 layout = runtime.BindingLayout(image);
-@@ -4822,6 +5000,19 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
+@@ -4822,6 +5006,19 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
          image.binding.is_bound = 1u;
          bound_images.emplace_back(entry.id);
          image.usage.texture = 1u;
@@ -477,7 +485,7 @@ index 6542cc9..960866c 100644
      const bool reduced = ReducedScene(color) && scene_targets.EligibleScene(depth);
      const u32 w = reduced ? scene_targets.Size().width : ow;
 diff --git a/gpu/shim/bbnr_rt.h b/gpu/shim/bbnr_rt.h
-index 4e0c546..bf8dd09 100644
+index 4e0c546..c65d8fc 100644
 --- a/gpu/shim/bbnr_rt.h
 +++ b/gpu/shim/bbnr_rt.h
 @@ -47,6 +47,8 @@ bool Requested();
@@ -510,8 +518,17 @@ index 4e0c546..bf8dd09 100644
  /// A light shader of the game (by pixel shader program hash), or nullptr.
  struct LightShader;
  const LightShader* FindLightShader(uint64_t ps_hash);
+@@ -126,6 +142,8 @@ void SetLightSetIds(void* texture);
+ void SetGBuffer(int index, void* texture);
+ /// The light shaders' normal texture (world normals, rgb x 2 - 1), each light draw.
+ void SetLightNormal(void* texture);
++/// Whether this frame's light pass still wants its normal (none taken yet).
++bool NormalWanted();
+ /// The light composite pixel shader that also applies the fog (32e47788: per light set, distance
+ /// and height fog; its buffer 0 holds 6 float4 a set).
+ bool FogShader(uint64_t ps_hash);
 diff --git a/gpu/shim/bbnr_rt.mm b/gpu/shim/bbnr_rt.mm
-index d941071..ae4a031 100644
+index d941071..68ce399 100644
 --- a/gpu/shim/bbnr_rt.mm
 +++ b/gpu/shim/bbnr_rt.mm
 @@ -10,10 +10,12 @@
@@ -2958,7 +2975,20 @@ index d941071..ae4a031 100644
                          s.frame, texture, (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.pixelFormat,
                          (__bridge void*)s.gbuf[1], (__bridge void*)s.set_ids, (__bridge void*)s.gbuf_target0,
                          (__bridge void*)s.gbuf_extra);
-@@ -5304,18 +6558,8 @@ bool BeginLocalLights(void* command_buffer, std::string& error) {
+@@ -5285,6 +6539,12 @@ void SetLightNormal(void* texture) {
+     }
+ }
+ 
++bool NormalWanted() {
++    State& s = St();
++    std::scoped_lock lock{s.mutex};
++    return s.ok && s.normal_frame != s.frame;
++}
++
+ void SetLightSetIds(void* texture) {
+     State& s = St();
+     std::scoped_lock lock{s.mutex};
+@@ -5304,18 +6564,8 @@ bool BeginLocalLights(void* command_buffer, std::string& error) {
          }
          for (int i = 0; i < 2; ++i) {
              id<MTLTexture> t = targets[i];
@@ -2979,7 +3009,7 @@ index d941071..ae4a031 100644
          }
          id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
          blit.label = @"bbnr rt lights after the moon";
-@@ -5372,7 +6616,7 @@ int LightKind(State& s, const Frame& f, const GpuLight& l, const GameLight& g) {
+@@ -5372,7 +6622,7 @@ int LightKind(State& s, const Frame& f, const GpuLight& l, const GameLight& g) {
              }
              if (dcam > 0.16f && dl > 0.09f && diff < 0.12f) {
                  s.player_lights[sig] = true;
@@ -2988,7 +3018,7 @@ index d941071..ae4a031 100644
              }
              it->second = {{w[0], w[1], w[2]}, {cam[0], cam[1], cam[2]}, now};
              if (s.player_lights.count(sig)) {
-@@ -5588,6 +6832,258 @@ static void WindowPanes(const State& s, State::WindowInfo& w) {
+@@ -5588,6 +6838,258 @@ static void WindowPanes(const State& s, State::WindowInfo& w) {
      }
  }
  
@@ -3247,7 +3277,7 @@ index d941071..ae4a031 100644
  bool EndLights(const Frame& f, std::string& error) {
      State& s = St();
      std::scoped_lock lock{s.mutex};
-@@ -5598,7 +7094,7 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -5598,7 +7100,7 @@ bool EndLights(const Frame& f, std::string& error) {
          static int printed = 0;
          if (log && s.frame > 400 && printed < 60) {
              ++printed;
@@ -3256,7 +3286,7 @@ index d941071..ae4a031 100644
                          s.frame, s.seg_lights.size(), s.sets_buf ? 1 : 0, (unsigned long long)s.sets_bytes,
                          s.seg_local_split ? 1 : 0, s.seg_cam_valid ? 1 : 0, (__bridge void*)s.seg_diffuse,
                          (__bridge void*)s.seg_specular);
-@@ -5609,8 +7105,20 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -5609,8 +7111,20 @@ bool EndLights(const Frame& f, std::string& error) {
          ++s.stat_segments;
          s.frame_had_lights = true;
          const bool has_sets = s.moon && s.sets_buf && s.set_ids && s.sets_bytes >= 288;
@@ -3279,7 +3309,7 @@ index d941071..ae4a031 100644
                  // No local light gave the camera rows: the moon alone needs no light fit.
              } else {
                  return true;
-@@ -5647,10 +7155,10 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -5647,10 +7161,10 @@ bool EndLights(const Frame& f, std::string& error) {
              ++s.stat_fit_failed;
              static int printed = 0;
              if (printed++ < 4) {
@@ -3293,7 +3323,7 @@ index d941071..ae4a031 100644
              }
              return false;
          }
-@@ -5665,7 +7173,38 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -5665,7 +7179,38 @@ bool EndLights(const Frame& f, std::string& error) {
                              s.gbuf[1].width == depth.width && s.set_ids.width == depth.width &&
                              s.set_ids.height == depth.height;
          std::vector<GpuLight> lights;
@@ -3332,7 +3362,7 @@ index d941071..ae4a031 100644
          for (const GameLight& g : s.seg_lights) {
              GpuLight l{};
              for (int k = 0; k < 3; ++k) {
-@@ -5674,11 +7213,101 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -5674,11 +7219,101 @@ bool EndLights(const Frame& f, std::string& error) {
              }
              const double r2 = g.model == 2 ? double(g.value) * g.value : 1.0 / double(g.value);
              l.pos_k[3] = float(1.0 / (r2 * scale * scale));
@@ -3436,7 +3466,7 @@ index d941071..ae4a031 100644
              if (direct && kind == 0) {
                  // A real source: inverse square from its source, windowed out at its reach.
                  const float R = float(std::sqrt(r2) * scale);
-@@ -5712,8 +7341,60 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -5712,8 +7347,60 @@ bool EndLights(const Frame& f, std::string& error) {
                      }
                  }
              }
@@ -3497,7 +3527,7 @@ index d941071..ae4a031 100644
          if (direct && s.dl_smooth < 1.0f) {
              const float* iv = f.inv_view;
              std::vector<bool> claimed(s.colour_tracks.size(), false);
-@@ -5848,7 +7529,7 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -5848,7 +7535,7 @@ bool EndLights(const Frame& f, std::string& error) {
              if (dump_at > 0.0f && since >= dump_at + next * gap && next < count && !lights.empty()) {
                  ++next;
                  const float* iv = f.inv_view;
@@ -3506,7 +3536,7 @@ index d941071..ae4a031 100644
                              since, s.frame, lights.size(), iv[3], iv[7], iv[11]);
                  static const float near = EnvFloat("BB_RT_LIGHT_DUMP_NEAR", 1e9f);
                  for (const GpuLight& l : lights) {
-@@ -5861,7 +7542,7 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -5861,7 +7548,7 @@ bool EndLights(const Frame& f, std::string& error) {
                      const bool spot = l.m[12] != 0.0f || l.m[13] != 0.0f || l.m[14] != 0.0f || l.m[15] != 0.0f;
                      float w[3];
                      for (int r = 0; r < 3; ++r) w[r] = iv[r * 4] * v[0] + iv[r * 4 + 1] * v[1] + iv[r * 4 + 2] * v[2] + iv[r * 4 + 3];
@@ -3515,14 +3545,13 @@ index d941071..ae4a031 100644
                                  l.col[0], l.col[1], l.col[2], std::floor(l.col[3]), kind, spot ? "spot" : "    ", dist,
                                  w[0], w[1], w[2]);
                      if (spot) {
-@@ -5870,18 +7551,153 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -5870,18 +7557,153 @@ bool EndLights(const Frame& f, std::string& error) {
                          float aw[3];
                          for (int r = 0; r < 3; ++r) aw[r] = iv[r * 4] * a3[0] + iv[r * 4 + 1] * a3[1] + iv[r * 4 + 2] * a3[2];
                          const float al = std::sqrt(aw[0] * aw[0] + aw[1] * aw[1] + aw[2] * aw[2]);
 -                        if (al > 0.0f) std::printf("  axis %+.2f %+.2f %+.2f", aw[0] / al, aw[1] / al, aw[2] / al);
 +                        if (al > 0.0f) RtLog("  axis %+.2f %+.2f %+.2f", aw[0] / al, aw[1] / al, aw[2] / al);
-                     }
--                    std::printf("\n");
++                    }
 +                    RtLog("\n");
 +                }
 +            }
@@ -3578,7 +3607,8 @@ index d941071..ae4a031 100644
 +                    if (dx * dx + dy * dy + dz * dz <= s.glow_skip * s.glow_skip) {
 +                        covered = true;
 +                        ++s.stat_glow_kept;
-+                    }
+                     }
+-                    std::printf("\n");
 +                }
 +                if (!covered) picks.push_back({d2, k, {pv[0], pv[1], pv[2]}});
 +            }
@@ -3673,7 +3703,7 @@ index d941071..ae4a031 100644
              s.lbuf[ring] = [s.device newBufferWithLength:size options:MTLResourceStorageModeShared];
              s.lbuf_bytes[ring] = s.lbuf[ring] ? size : 0;
              s.lbuf_used = 0;
-@@ -5896,21 +7712,18 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -5896,21 +7718,18 @@ bool EndLights(const Frame& f, std::string& error) {
          const uint32_t w = uint32_t(depth.width), h = uint32_t(depth.height);
          const uint32_t rw = (w + s.shadow_scale - 1) / s.shadow_scale;
          const uint32_t rh = (h + s.shadow_scale - 1) / s.shadow_scale;
@@ -3702,7 +3732,7 @@ index d941071..ae4a031 100644
              s.tiles = [s.device newBufferWithLength:tiles_bytes options:MTLResourceStorageModePrivate];
              s.tiles_bytes = s.tiles ? tiles_bytes : 0;
          }
-@@ -5966,7 +7779,52 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -5966,7 +7785,52 @@ bool EndLights(const Frame& f, std::string& error) {
          L.pad3 = s.player_light;
          L.pad4 = s.motivated ? 1.0f : 0.0f;
          L.direct = direct ? 1u : 0u;
@@ -3756,7 +3786,7 @@ index d941071..ae4a031 100644
          L.dl_spec = s.dl_spec;
          L.dl_wrap = s.dl_wrap;
          L.dl_clear = s.dl_clear;
-@@ -5977,17 +7835,17 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -5977,17 +7841,17 @@ bool EndLights(const Frame& f, std::string& error) {
              const float* iv = f.inv_view;
              {
                  const float* m2 = static_cast<const float*>(s.probe_buf.contents) + 1000;
@@ -3777,7 +3807,7 @@ index d941071..ae4a031 100644
                          "camera forward %+.3f %+.3f %+.3f; scene hit %.3f m, depth %.3f m (instance %.0f)\n",
                          m[8], m[0], m[4], m[1], m[2], m[3], m[5], m[6], m[7], iv[2], iv[6], iv[10], m[9], m[10], m[11]);
              {
-@@ -5996,18 +7854,18 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -5996,18 +7860,18 @@ bool EndLights(const Frame& f, std::string& error) {
                  const int count = int(static_cast<const float*>(s.probe_buf.contents)[1199]);
                  for (int j = 0; j < std::min(count, 8); ++j) {
                      const float* t = all + j * 72;
@@ -3801,7 +3831,7 @@ index d941071..ae4a031 100644
          }
          L.dl_clear_max = s.dl_clear_max;
          L.moon_max = s.moon_max;
-@@ -6054,6 +7912,7 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -6054,6 +7918,7 @@ bool EndLights(const Frame& f, std::string& error) {
              }
              if (!wl.empty()) {
                  if (!s.window_lights[ring]) {
@@ -3809,7 +3839,7 @@ index d941071..ae4a031 100644
                      s.window_lights[ring] = [s.device newBufferWithLength:16 * sizeof(WindowLightHost)
                                                                    options:MTLResourceStorageModeShared];
                  }
-@@ -6085,6 +7944,7 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -6085,6 +7950,7 @@ bool EndLights(const Frame& f, std::string& error) {
          s.prev_size[0] = float(w);
          s.prev_size[1] = float(h);
          s.ratio_history = f.camera_valid;
@@ -3817,7 +3847,7 @@ index d941071..ae4a031 100644
          const uint32_t base = (s.frame % SampleFrames) * SamplesPerFrame;
          const bool timing = s.timing;
          {
-@@ -6108,18 +7968,23 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -6108,18 +7974,23 @@ bool EndLights(const Frame& f, std::string& error) {
              [enc dispatchThreadgroups:MTLSizeMake(tiles_x, tiles_y, 1)
                  threadsPerThreadgroup:MTLSizeMake(TileSize, TileSize, 1)];
              [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -3843,7 +3873,7 @@ index d941071..ae4a031 100644
                  s.probe_buf = [s.device newBufferWithLength:8192 options:MTLResourceStorageModeShared];
                  std::memset(s.probe_buf.contents, 0, 8192);
              }
-@@ -6141,6 +8006,7 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -6141,6 +8012,7 @@ bool EndLights(const Frame& f, std::string& error) {
              [enc setBuffer:s.tiles offset:0 atIndex:3];
              [enc setBytes:&P length:sizeof(P) atIndex:4];
              if (!s.shadow_counts) {
@@ -3851,7 +3881,7 @@ index d941071..ae4a031 100644
                  s.shadow_counts = [s.device newBufferWithLength:32 * Ring options:MTLResourceStorageModeShared];
                  std::memset(s.shadow_counts.contents, 0, 32 * Ring);
              }
-@@ -6154,12 +8020,37 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -6154,12 +8026,37 @@ bool EndLights(const Frame& f, std::string& error) {
              }
              [enc setBuffer:s.shadow_counts offset:ring * 32 atIndex:5];
              [enc dispatchThreads:MTLSizeMake(rw, rh, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
@@ -3892,7 +3922,7 @@ index d941071..ae4a031 100644
                  ReflParams RP{};
                  std::copy(f.inv_view, f.inv_view + 12, RP.inv_view);
                  std::copy(L.prev_view, L.prev_view + 12, RP.prev_view);
-@@ -6175,6 +8066,7 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -6175,6 +8072,7 @@ bool EndLights(const Frame& f, std::string& error) {
                  RP.strength = s.refl_strength;
                  RP.frame = s.frame;
                  std::copy(L.to_scene, L.to_scene + 12, RP.to_scene);
@@ -3900,7 +3930,7 @@ index d941071..ae4a031 100644
                  GiParams G{};
                      G.moon_sin_min = s.moon_own ? std::sin(s.moon_elev * 3.14159265f / 180.0f) : 0.0f;
                      G.moon_azim = s.moon_own ? s.moon_azim * 3.14159265f / 180.0f : 0.0f;
-@@ -6206,6 +8098,7 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -6206,6 +8104,7 @@ bool EndLights(const Frame& f, std::string& error) {
                  [enc setBuffer:s.sky_acc offset:0 atIndex:8];
                  [enc dispatchThreads:MTLSizeMake(rw, rh, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
                  s.refl_history = true;
@@ -3908,7 +3938,7 @@ index d941071..ae4a031 100644
                  ++s.stat_refl_frames;
              }
              [enc endEncoding];
-@@ -6240,13 +8133,14 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -6240,13 +8139,14 @@ bool EndLights(const Frame& f, std::string& error) {
                                                 (s.debug_mode >= 19 && s.debug_mode <= 26) || s.debug_mode == 33
                                             ? s.debug_mode : (s.refl_split ? 2 : 0))};
              [enc setFragmentTexture:do_refl ? s.refls[s.frame & 1] : s.ratio atIndex:6];
@@ -3924,7 +3954,7 @@ index d941071..ae4a031 100644
                  s.ncount = [s.device newBufferWithLength:(32 + 48 * 4) * 4 options:MTLResourceStorageModeShared];
                  std::memset(s.ncount.contents, 0, (32 + 48 * 4) * 4);
              }
-@@ -6260,21 +8154,86 @@ bool EndLights(const Frame& f, std::string& error) {
+@@ -6260,21 +8160,86 @@ bool EndLights(const Frame& f, std::string& error) {
          if (timing) {
              id<MTLCounterSampleBuffer> samples = s.samples;
              const double tick = s.tick_ns;
@@ -4016,7 +4046,7 @@ index d941071..ae4a031 100644
          s.dbg_light_offset = offset;
          s.dbg_light_count = light_count;
          s.lights_frame = s.frame;
-@@ -6334,6 +8293,6 @@ float Exposure() {
+@@ -6334,6 +8299,6 @@ float Exposure() {
      auto& s = BbRt::St();
      const bool paused = !s.paused.load();
      s.paused.store(paused);
