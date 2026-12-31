@@ -104,7 +104,8 @@ The user's shell is fish: commands for the user to run go in fish syntax.
   (`live_resolution=1`: the game keeps its 1920×1080 targets, a reduced scene is drawn into
   proxies). A 1920×1080 output runs it in `TemporalUpscaler::Run()` (any preset; the MetalFX
   denoiser upscales), another output in `RunScaledRayTracing()` at the same trigger (the upscale
-  itself stays in `RunScaled()`, on the tonemapped frame: no denoiser yet). Without live changes
+  itself stays in `RunScaled()`, on the tonemapped frame; the denoiser gets it as linear light
+  through `BbRt::TonemapInverse` and `TonemapForward`, the reference's reversible tonemap). Without live changes
   a non-1080p output is a start-up patch (the game's targets at the patched size) and only
   `EndLights` runs. `BuildScene` (BLAS/TLAS) runs from whichever comes first in the frame.
 - **Reduced scene (proxies).** With a reduced scene every scene target the hooks read or draw

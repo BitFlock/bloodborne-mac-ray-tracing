@@ -310,7 +310,8 @@ rasterizer. Search the patch for `BB_RT_`.
   don't run ray tracing. Lower MetalFX presets (Quality and below) and outputs other than
   1920×1080 (1440p, 4K) run all of it only with **Advanced › Live resolution changes** on; without
   it they keep the shadows, reflections and halos but lose the fog shafts, auto exposure and the
-  denoiser. The denoiser (`BB_RT_DENOISE=1`) runs at a 1920×1080 output only.
+  denoiser. At those outputs the denoiser (`BB_RT_DENOISE=1`) works on the game's tonemapped
+  frame turned back into linear light; it costs more there (about 8-10 ms at 4K).
 - **Light table:** `gpu/shim/bbnr_rt_lights.inc` lists where the game's 80 light shaders keep
   their lights. `tools/rt_light_table.py` rebuilds it from a run with `BBNR_DUMP_SPIRV=<dir>`.
 
