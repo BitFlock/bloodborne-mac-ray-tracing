@@ -98,6 +98,7 @@ below, so it can be turned off on its own. `scripts/package.sh` builds the relea
 | `BB_RT_FIRE_LIFT` | 0.5 | How far fire pits lift their light (m) |
 | `BB_RT_FIRE_LIFT_RMIN` | 10 | Smallest range of a fire that counts as a fire pit (m) |
 | `BB_RT_DYN_NEAR` / `BB_RT_DYN_FAR` | 10 / 25 | Distances (m) beyond which animated models refit every 2nd / 4th frame. 0: off |
+| `BB_RT_DYN_FLAME` | 3 | Animated models within this (m) of a carried flame (a torch-bearer's arm) are updated every frame at any distance: their shadow is cast from centimetres. 0: off |
 | `BB_RT_OCCURRENCE_KEY` | 1 | A draw repeated in a frame gets its own BLAS per copy. 0: copies share one |
 | `BB_RT_REFIT_STAGGER` | 1 | Spread animated models' periodic rebuilds over `BB_RT_DYN_REBUILD` frames. 0: off |
 | `BB_RT_REBUILD_BUDGET` | 1048576 | Triangles of full BLAS builds a frame; the rest wait a frame. 0: no limit |
