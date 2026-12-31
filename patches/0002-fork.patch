@@ -460,10 +460,117 @@ index a98e257..e05247e 100644
          entry->desc.width = proxy.width;
          entry->desc.height = proxy.height;
 diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_temporal_upscaler.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_temporal_upscaler.cpp
-index 6542cc9..960866c 100644
+index 6542cc9..cce7adf 100644
 --- a/gpu/shadps4/video_core/renderer_vulkan/vk_temporal_upscaler.cpp
 +++ b/gpu/shadps4/video_core/renderer_vulkan/vk_temporal_upscaler.cpp
-@@ -1232,6 +1232,20 @@ void TemporalUpscaler::Run() {
+@@ -408,6 +408,80 @@ bool TemporalUpscaler::RasterScaling() const {
+     return !scaled_session && scene_targets.Reduced() && !done_this_frame;
+ }
+ 
++// An output other than 1920x1080 upscales at the end (RunScaled), from the game's tonemapped
++// frame, so Run() and with it the ray tracer's frame passes (Encode: fog shafts, auto exposure,
++// grade) never ran there. With live resolution changes the game keeps its 1920x1080 targets and
++// the scene is drawn at the render size: into proxies when that differs (SceneTargets), else into
++// the targets themselves (4K at Performance: 1920x1080). The same inputs Run() takes, here before
++// the post chain. Without live changes (a start-up resolution patch: the game's own targets at
++// the patched size) nothing changes.
++void TemporalUpscaler::RunScaledRayTracing() {
++#if BB_METAL_BACKEND
++    if (!BbRt::Requested() || scaled_session || !UseMetalFx() || !scene_color || !camera_motion.Ready() ||
++        !Active()) {
++        return;
++    }
++    auto& color = texture_cache.GetImage(scene_color);
++    auto& depth = texture_cache.GetImage(camera_motion.Depth());
++    if (ToVk(color.info.pixel_format) != vk::Format::eR16G16B16A16Sfloat ||
++        color.info.size.width != 1920 || color.info.size.height != 1080 ||
++        depth.info.size.width != 1920 || depth.info.size.height != 1080) {
++        return;
++    }
++    // The ray tracer writes the scene colour as a storage image (Run() does the same).
++    if (color.allowed_storage &&
++        !VideoCore::Backend::Has(color.backing->desc.usage, VideoCore::Backend::ImageUse::Storage)) {
++        runtime.UpgradeUsage(&color);
++    }
++    const bool reduced = scene_targets.Reduced() && scene_targets.EligibleScene(color) &&
++                         scene_targets.EligibleScene(depth);
++    // The resources RunScaled makes later this frame (the same sizes: none is made twice).
++    const auto [w, h] = SceneSize(color.info.size.width, color.info.size.height);
++    if (!EnsureResources(w, h, target_width, target_height, false)) {
++        return;
++    }
++    scheduler.EndRendering();
++    vk::Image input_color = color.GetImage(), input_depth = depth.GetImage();
++    vk::ImageView input_depth_view = CachedView(depth, ToVk(depth.info.pixel_format), vk::ImageAspectFlagBits::eDepth);
++    runtime.Transit(&depth, VideoCore::Backend::ImageAccess::ComputeRead);
++    runtime.Transit(&color, VideoCore::Backend::ImageAccess::ComputeRead);
++    runtime.FlushBarriers();
++    if (reduced) {
++        VideoCore::ImageViewInfo ci;
++        ci.format = color.info.pixel_format;
++        const auto c = scene_targets.Read(scene_color, ci);
++        ci.format = depth.info.pixel_format;
++        const auto d = scene_targets.Read(camera_motion.Depth(), ci);
++        input_color = NativeImage(c.image);
++        input_depth = NativeImage(d.image);
++        input_depth_view = NativeImageView(d.view);
++    }
++    auto cmdbuf = scheduler.CommandBuffer();
++    const auto all = vk::PipelineStageFlagBits2::eAllCommands;
++    const auto motion_barrier = [&](vk::ImageLayout old_layout, vk::PipelineStageFlags2 src_stage,
++                                    vk::AccessFlags2 src_access, vk::PipelineStageFlags2 dst_stage,
++                                    vk::AccessFlags2 dst_access) {
++        const vk::ImageMemoryBarrier2 barrier{
++            .srcStageMask = src_stage,
++            .srcAccessMask = src_access,
++            .dstStageMask = dst_stage,
++            .dstAccessMask = dst_access,
++            .oldLayout = old_layout,
++            .newLayout = vk::ImageLayout::eGeneral,
++            .image = vk::Image(motion_image),
++            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
++        };
++        ActiveStreamEncoder().Barrier(cmdbuf, {.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
++    };
++    motion_barrier(vk::ImageLayout::eUndefined, all, vk::AccessFlagBits2::eNone,
++                   vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite);
++    camera_motion.RecordMotion(ToNative(input_depth_view), ToNative(*motion_view), w, h);
++    motion_barrier(vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
++                   vk::AccessFlagBits2::eShaderWrite, all, vk::AccessFlagBits2::eShaderRead);
++    RunRayTracing(input_color, input_depth, w, h);
++#endif
++}
++
+ void TemporalUpscaler::RunRayTracing(vk::Image color, vk::Image depth, u32 w, u32 h) {
+ #if BB_METAL_BACKEND
+     if (!BbRt::Requested() || !MetalFrameOn() || !BbRt::Ready(MetalLayer::MtlDevice())) {
+@@ -565,6 +639,7 @@ bool TemporalUpscaler::OnFrameStart() {
+     ui_phase = false;
+     ui_read_barrier = false;
+     done_this_frame = false;
++    rt_scaled_done = false;
+     ldr_target = {};
+     scene_color = {};
+     snapshot_taken = false;
+@@ -585,7 +660,16 @@ bool TemporalUpscaler::OnFrameStart() {
+ }
+ 
+ void TemporalUpscaler::OnDispatch(u64 cs_hash) {
+-    if (cs_hash != trigger_hash || done_this_frame || failed || Scaled()) {
++    if (cs_hash != trigger_hash || done_this_frame || failed) {
++        return;
++    }
++    if (Scaled()) {
++        // bloodborne-mac-rt: the scene is finished here at any output; the ray tracer's frame
++        // passes (fog shafts, exposure, grade) run on its HDR colour before the post chain.
++        if (!rt_scaled_done) {
++            rt_scaled_done = true;
++            RunScaledRayTracing();
++        }
+         return;
+     }
+     done_this_frame = true;
+@@ -1232,6 +1316,20 @@ void TemporalUpscaler::Run() {
      }
      auto& color = texture_cache.GetImage(scene_color);
      auto& depth = texture_cache.GetImage(camera_motion.Depth());
@@ -484,6 +591,44 @@ index 6542cc9..960866c 100644
      const u32 ow = color.info.size.width, oh = color.info.size.height;
      const bool reduced = ReducedScene(color) && scene_targets.EligibleScene(depth);
      const u32 w = reduced ? scene_targets.Size().width : ow;
+@@ -1941,6 +2039,14 @@ void TemporalUpscaler::RunScaled() {
+         if (BbSettings::Get().upscaler == BbSettings::UpscalerTaa) {
+             RecordTaa(color_view, depth_view);
+         } else if (use_metalfx) {
++#if BB_METAL_BACKEND
++            // bloodborne-mac-rt: the denoiser's inputs RunScaledRayTracing made are for linear
++            // colour; this frame is tonemapped: the temporal scaler upscales it.
++            if (BbRt::DenoiseRequested()) {
++                BbRt::DenoiseInputs unused{};
++                BbRt::TakeDenoiseInputs(unused);
++            }
++#endif
+             ok4 = RecordMetalFx({color_image, ToVk(color.info.pixel_format),
+                                  vk::ImageAspectFlagBits::eColor},
+                                 {depth_image, depth_format, vk::ImageAspectFlagBits::eDepth}, w, h,
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_temporal_upscaler.h b/gpu/shadps4/video_core/renderer_vulkan/vk_temporal_upscaler.h
+index 3efaf4b..2d6d2ad 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_temporal_upscaler.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_temporal_upscaler.h
+@@ -176,6 +176,10 @@ private:
+     /// bloodborne-mac-rt: ray tracing on Metal (shim/bbnr_rt.h, BB_RT=1) over the HDR scene colour,
+     /// after the motion vectors and before MetalFX.
+     void RunRayTracing(vk::Image color, vk::Image depth, u32 width, u32 height);
++    /// bloodborne-mac-rt: at an output other than 1920x1080 with live resolution changes, the ray
++    /// tracer over the HDR scene colour's proxy at the same trigger (the upscale itself stays at
++    /// the end, RunScaled, on the tonemapped frame).
++    void RunScaledRayTracing();
+     void RunUiOnly(VideoCore::ImageId color, VideoCore::ImageId depth);
+     void EnsureUiResources(u32 width, u32 height, vk::Format color, vk::Format depth);
+     void PrepareUiDepth(VideoCore::ImageId depth);
+@@ -243,6 +247,7 @@ private:
+     u64 trigger_hash = 0x9a9cf8a9;
+     VideoCore::ImageId scene_color{};
+     bool done_this_frame = false;
++    bool rt_scaled_done = false; ///< bloodborne-mac-rt: RunScaledRayTracing ran this frame
+     u32 preset_file_frames = 0; ///< BB_PRESET_FILE polling
+     u32 applied_output = 0; ///< BbSettings::PackSize; 0: none yet
+     float applied_aspect = 0.0f; ///< told to the game hooks
 diff --git a/gpu/shim/bbnr_rt.h b/gpu/shim/bbnr_rt.h
 index 4e0c546..c65d8fc 100644
 --- a/gpu/shim/bbnr_rt.h

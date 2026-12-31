@@ -13,11 +13,11 @@ changed resets `runtime/`'s sources and applies everything again.
 
 - `0001-metal-ray-tracing.patch` is the upstream ray tracing patch (kairess). It adds most of the
   code, mainly `gpu/shim/bbnr_rt.mm`. It is never edited.
-- `0002-fork.patch` is all of this fork's fixes and additions. It touches only eight files:
+- `0002-fork.patch` is all of this fork's fixes and additions. It touches only nine files:
   `gpu/shim/bbnr_rt.mm`, `gpu/shim/bbnr_rt.h`, `gpu/shim/bbport_settings.h`,
   `gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp` and `vk_rasterizer.h`,
   `gpu/shadps4/video_core/renderer_metal/mtl_vk_layer.mm`,
-  `gpu/shadps4/video_core/renderer_vulkan/vk_temporal_upscaler.cpp`,
+  `gpu/shadps4/video_core/renderer_vulkan/vk_temporal_upscaler.cpp` and `vk_temporal_upscaler.h`,
   `gpu/shadps4/video_core/renderer_vulkan/vk_scene_resolution.cpp`.
 - `tools/rt_light_table.py` finds the game's light shaders (the light layouts in
   `bbnr_rt_lights.inc`).
@@ -100,11 +100,12 @@ The user's shell is fish: commands for the user to run go in fish syntax.
 - **Two entry points.** `EndLights` hooks the game's light pass, at any resolution and preset:
   light culling, lamp shadows, moon shadows, reflections, and the composite (`rt_lcomp`).
   `Encode` (from `RunRayTracing`, the upscaler) runs GI, fog shafts, auto exposure, the denoiser
-  inputs and the 300-frame stats, but **only** in `TemporalUpscaler::Run()` with MetalFX: a
-  1920×1080 output at Native AA, or a lower preset with "Live resolution changes" on
-  (`live_resolution=1`: the scene is drawn into smaller proxies, `Run()` gets render size below
-  output size and the MetalFX denoiser upscales). Without live resolution a lower preset is a
-  start-up patch, the upscale runs in `RunScaled()` on the tonemapped 8-bit frame, and only
+  inputs and the 300-frame stats, with MetalFX and "Live resolution changes" on
+  (`live_resolution=1`: the game keeps its 1920×1080 targets, a reduced scene is drawn into
+  proxies). A 1920×1080 output runs it in `TemporalUpscaler::Run()` (any preset; the MetalFX
+  denoiser upscales), another output in `RunScaledRayTracing()` at the same trigger (the upscale
+  itself stays in `RunScaled()`, on the tonemapped frame: no denoiser yet). Without live changes
+  a non-1080p output is a start-up patch (the game's targets at the patched size) and only
   `EndLights` runs. `BuildScene` (BLAS/TLAS) runs from whichever comes first in the frame.
 - **Reduced scene (proxies).** With a reduced scene every scene target the hooks read or draw
   into is its proxy (`Rasterizer::RtTexture`, `SceneTargets`); the full-size image is stale then.
