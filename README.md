@@ -122,6 +122,7 @@ below, so it can be turned off on its own. `scripts/package.sh` builds the relea
 | `BB_RT_GLOW_KEEP` / `BB_RT_GLOW_DIST` | 1800 / 40 | Glow lamps kept this many frames unseen, used within this distance (m) |
 | `BB_RT_SHADOW_CLAMP` | 1 | Light and moon shadow history clamped to the current frame's neighbourhood: edges stay steady, moving shadows do not trail. 0: plain history |
 | `BB_RT_MOON_SEED_STATIC` | 1 | The moon's soft-shadow sample fixed per pixel instead of new each frame. 0: new each frame |
+| `BB_RT_LIGHT_SEED_STATIC` | 1 | Each shadow pixel aims at the same point on each lamp every frame: the soft edge of a lamp shadow is a still dither instead of boiling at half resolution. 0: a new point each frame |
 | `BB_RT_SHADOW_GNORMAL` | 1 | Light shadows use the G-buffer normal with `BB_RT_LOOK=0` too. 0: the normal rebuilt from depth |
 | `BB_METAL_QUEUE_DEPTH` | 1024 | Command buffers Metal's queue may hold |
 
