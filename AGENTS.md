@@ -13,9 +13,10 @@ changed resets `runtime/`'s sources and applies everything again.
 
 - `0001-metal-ray-tracing.patch` is the upstream ray tracing patch (kairess). It adds most of the
   code, mainly `gpu/shim/bbnr_rt.mm`. It is never edited.
-- `0002-fork.patch` is all of this fork's fixes and additions. It touches only nine files:
+- `0002-fork.patch` is all of this fork's fixes and additions. It touches only ten files:
   `gpu/shim/bbnr_rt.mm`, `gpu/shim/bbnr_rt.h`, `gpu/shim/bbport_settings.h`,
   `gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp` and `vk_rasterizer.h`,
+  `gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp`,
   `gpu/shadps4/video_core/renderer_metal/mtl_vk_layer.mm`,
   `gpu/shadps4/video_core/renderer_vulkan/vk_temporal_upscaler.cpp` and `vk_temporal_upscaler.h`,
   `gpu/shadps4/video_core/renderer_vulkan/vk_scene_resolution.cpp`.
@@ -108,6 +109,12 @@ The user's shell is fish: commands for the user to run go in fish syntax.
   through `BbRt::TonemapInverse` and `TonemapForward`, the reference's reversible tonemap). Without live changes
   a non-1080p output is a start-up patch (the game's targets at the patched size) and only
   `EndLights` runs. `BuildScene` (BLAS/TLAS) runs from whichever comes first in the frame.
+- **Water (`BB_RT_WATER_SHEET`).** The game's water layer (ps `e3021062`) gets a position store
+  without the motion attachment (`motion_vectors` 2 in the pipeline key) and is hidden by a 1-pixel
+  scissor (an empty one skips the draw, its vertex shader too). Right after it
+  (`RtWaterAfterLayer`, at the next draw) `BbRt::Water` builds a primitive structure from that
+  frame's positions, shades the water per pixel (reflection rays on the frame's TLAS with the
+  largest light run's setup) and replaces its pixels in the layer's colour target.
 - **Reduced scene (proxies).** With a reduced scene every scene target the hooks read or draw
   into is its proxy (`Rasterizer::RtTexture`, `SceneTargets`); the full-size image is stale then.
   The light pass needs all its inputs at one size: a mismatch logs `input sizes:` and falls back
@@ -140,6 +147,9 @@ The user's shell is fish: commands for the user to run go in fish syntax.
   light runs of different sizes (a water mirror's second scene pass runs at half size).
 - Ring slots are rewritten `Ring` (8) frames later without waiting for the GPU. The CPU may run
   up to 4 frames ahead (`ObjectMotion::FrameSlots`), so `Ring` must stay above that.
+- The object-motion position history (the stored positions) is a buffer Metal does not track: the
+  layer orders its own encoders with fences. Work encoded outside the layer that reads positions a
+  draw just stored (the water pass) first encodes an event signal and wait on the command buffer.
 - Metal's command queue holds `BB_METAL_QUEUE_DEPTH` (1024) command buffers. Every
   `scheduler.CommandBuffer()` in direct mode takes one, and none is freed until the frame is
   submitted, so do not open one per draw.

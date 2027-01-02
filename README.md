@@ -68,6 +68,11 @@ below, so it can be turned off on its own. `scripts/package.sh` builds the relea
 - Flames flicker and sway, big fires are brighter and fire pits lift their light out of the
   pile, as in bloodborne-pc-path-tracing.
 - Separate brightness for lanterns and for the checkpoint lamp.
+- The game's forward water (the sea of the Fishing Hamlet, the sewers: its water layer, pixel
+  shader `e3021062`) is ray traced, as bloodborne-pc-path-tracing's water sheets: a mirror of the
+  scene, clear shallows and the game's fog over it. What lies under the water waves (refraction),
+  the waves are moving noise, and the water is drawn right after the game's layer from that
+  frame's positions, over open sea too.
 - Distant animated models are refitted less often (about 1 ms less BLAS time).
 - The log times GI, fog, reflections and the rest separately, reports frame pacing every 300
   frames, and writes a `slow at` line for each stretch under 20 FPS. Log lines are written in
@@ -124,6 +129,16 @@ below, so it can be turned off on its own. `scripts/package.sh` builds the relea
 | `BB_RT_SHADOW_CLAMP` | 1 | Light and moon shadow history clamped to the current frame's neighbourhood: edges stay steady, moving shadows do not trail. 0: plain history |
 | `BB_RT_MOON_SEED_STATIC` | 1 | The moon's soft-shadow sample fixed per pixel instead of new each frame. 0: new each frame |
 | `BB_RT_LIGHT_SEED_STATIC` | 1 | Each shadow pixel aims at the same point on each lamp every frame: the soft edge of a lamp shadow is a still dither instead of boiling at half resolution. 0: a new point each frame |
+| `BB_RT_WATER_SHEET` | 1 | The game's water layer ray traced (bloodborne-pc-path-tracing's water sheets): the layer hidden (its vertex shader still stores its positions), a structure of its own built from them right after it, and the water drawn over its pixels. 0: the game's water |
+| `BB_RT_WATER_LAYER` / `BB_RT_FX_SHEETS` | 0 / 0 | 1: the game's water layer / the mist sheet under it (`a28d2a7a`) drawn too |
+| `BB_RT_WATER_SHEET_DEPTH` / `BB_RT_WATER_RAISE` | 0.03 / 0.1 | The water counts this far (m) in front of the surface; its plane this far (m) above the game's sheet |
+| `BB_RT_WATER_ROUGH` / `BB_RT_WATER_SHEET_F0` | 0.05 / 0.5 | The mirror's roughness and reflectance (Schlick F0); the ground under it shows through with real water's 0.02 |
+| `BB_RT_WATER_MURK` | 5 | The ground shows through 1 - depth / this (m) of the water |
+| `BB_RT_WATER_BODY` | 0 | The murky water's own scattered light (the reference's body lobe; its default 1, noisy) |
+| `BB_RT_WATER_RIPPLE` / `BB_RT_WATER_WAVES` | 0.1 / 1 | The waves' slope; 1: five layers of moving noise (1.6 to 0.16 m), 0: the reference's six sine waves |
+| `BB_RT_WATER_REFRACT` | 1 | What lies under the water waves: shifted by the waves' tilt x this (m), up to 2 m deep. 0: off |
+| `BB_RT_WATER_FOG` | 1 | The game's distance and height fog over the water (BigYig's formula), in the class of what lies under it. 0: off |
+| `BB_RT_WATER_DEBUG` | 0 | 1: the water blue; 2: its surface's tilt (grey: level) |
 | `BB_RT_SHADOW_GNORMAL` | 1 | Light shadows use the G-buffer normal with `BB_RT_LOOK=0` too. 0: the normal rebuilt from depth |
 | `BB_METAL_QUEUE_DEPTH` | 1024 | Command buffers Metal's queue may hold |
 
@@ -162,6 +177,10 @@ What has been taken from
   - Lamps kept where the game stops drawing them (`KeepOffscreenLight`, fixed emitters).
   - The alpha test on reflection rays (`AlphaTestPasses`).
   - Its fog march fixes in kairess's fog shafts: `StepOffset`, the history's neighbour search, `SetIdAt`.
+  - Water sheets: the game's water layer (`WaterLayerShader`) with its position store
+    (`motion_store`), hidden, and its sheet water shading (`WaterFind`, the raised plane, the GGX
+    mirror of the sheet F0, linear clarity, the body lobe); drawn after the layer rather than in
+    the light pass.
 
 **Open**
 
@@ -169,7 +188,8 @@ What has been taken from
   ported instead), and the held torch told by its fire effect.
 - Reflections (`BB_RT_REFLECT`, also with `BB_RT_LOOK=0`): the
   sky's colour by direction and the learned sky image on misses, puddles and backed mirrors,
-  water sheets, and halos in water (`MirrorHalo`).
+  and in water sheets the lamp images (`FlameImage`), halos (`MirrorHalo`), blood decals and the
+  water's scatter.
 - With `BB_RT_LOOK=1` (its own lighting): the visibility of each light kept apart instead of one
   share per pixel, warm fills and pulsing lights in its light classes, the fill-light visibility
   test, the rest of its off-screen light keep, the flame-size light model, skipping the game's
