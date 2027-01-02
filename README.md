@@ -2,10 +2,12 @@
 
 Real-time ray tracing for [bloodborne-mac](https://github.com/bloodborne-native/bloodborne-mac)
 (the native macOS port of Bloodborne) on Apple Silicon's Metal ray tracing: shadows from every
-lamp, torch and the moon, dim lamps and fires as real light sources, flickering flames and lamp
-halos. It started as a fork of [kairess/bloodborne-mac-rt](https://github.com/kairess/bloodborne-mac-rt)
-(the ray tracing itself) and adds fixes and the lamp and flame lighting of
-[bloodborne-pc-path-tracing](https://github.com/Joaovitor404silva/bloodborne-pc-path-tracing).
+lamp, torch and the moon, dim lamps and fires as real light sources, flickering flames, lamp
+halos, reflections, and ray-traced water. It started as a fork of
+[kairess/bloodborne-mac-rt](https://github.com/kairess/bloodborne-mac-rt) (the ray tracing itself)
+and adds fixes and features ported from
+[bloodborne-pc-path-tracing](https://github.com/Joaovitor404silva/bloodborne-pc-path-tracing) and
+[bloodborne_path_tracing](https://github.com/BigYig/bloodborne_path_tracing) (BigYig).
 
 ## Install
 
@@ -60,6 +62,13 @@ below, so it can be turned off on its own. `scripts/package.sh` builds the relea
   textures were bound from the memoized set lost its alpha texture for that frame and left the
   light shadows. With `BB_RT_LOOK=0` the light shadows also use the G-buffer normal, as
   `BB_RT_LOOK=1` does: the normal rebuilt from depth flipped at edges and dropped the light.
+- Reflections were black: the light pass never set their brightness clamp (0), so glossy
+  surfaces only lost the game's own shine. They now mirror the scene.
+- Reflections stopped for long stretches, and the light turned faceted: a water mirror's
+  half-size light pass took the light's normal away, and a check refused the normal whenever
+  the game had drawn it into its first G-buffer target.
+- What surfaces and the water mirrored got the grade (`BB_RT_GRADE`) twice: the image they take
+  it from was stored after the grade.
 
 **Additions**
 
@@ -210,6 +219,24 @@ What has been taken from
 Also left out because the reference itself measured no gain or keeps them off: ReSTIR DI, BLAS
 compaction, far and tiny instance culling, mist, and traced fog in place of the game's.
 
+## bloodborne_path_tracing (BigYig): ported, open
+
+**Ported**
+
+- Light through leaves (`LeafTransmission`, `BB_RT_LEAF_THROUGH`).
+- Over the ray-traced water: the game's distance and height fog with the combine's formulas, as
+  its water pass applies them; and, on its suggestion for the game's own lighting, what lies
+  under the water read from the picture before the water, shifted by the waves (refraction).
+
+**Open**
+
+- Its volumetric fog (a froxel grid lit by the moon and the lamps, with self-shadowing and far
+  haze, in place of the game's fog): next.
+- The hip lantern's light position (`LampPosition`), its lamp edits and sky by direction in
+  reflections.
+- Not portable on top of the game's lighting: its path tracer (radiance cache, sky map), and its
+  forward water replacing the game's water shader.
+
 ## What the ray tracing adds (kairess's patch)
 
 ![Ray tracing off and on in Forsaken Castle Cainhurst](docs/rt-off-on.jpg)
@@ -335,6 +362,12 @@ rasterizer. Search the patch for `BB_RT_`.
   it they keep the shadows, reflections and halos but lose the fog shafts, auto exposure and the
   denoiser. At those outputs the denoiser (`BB_RT_DENOISE=1`) works on the game's tonemapped
   frame turned back into linear light; it costs more there (about 8-10 ms at 4K).
+- **Fog shafts while moving:** each fog pixel marches 4 moon rays a frame; standing still the
+  history averages them, moving (notably in the Fishing Hamlet, full of masts and nets) the
+  pattern boils. `BB_RT_FOG_STEPS=16` makes it much calmer at some cost.
+- **Water:** the ray-traced water needs MetalFX on (the upscaler records the draws' positions)
+  and reflections on (`BB_RT_REFLECT=1` with `BB_RT_LOOK=0`); without them the game's water is
+  drawn. Indirect water draws stay the game's.
 - **Light table:** `gpu/shim/bbnr_rt_lights.inc` lists where the game's 80 light shaders keep
   their lights. `tools/rt_light_table.py` rebuilds it from a run with `BBNR_DUMP_SPIRV=<dir>`.
 
@@ -345,7 +378,9 @@ G-buffer pass, each draw becomes a Metal primitive acceleration structure, cache
 buffer and refitted when it is skinned, under one instance structure per frame. The game's
 light pass is snapshotted to read its lights per draw. Then, before MetalFX, a compute pass
 traces shadows, GI, reflections and fog from the depth buffer and composites them into the
-HDR scene colour, with temporal accumulation along the motion vectors. The F9 switch and the
+HDR scene colour, with temporal accumulation along the motion vectors. The game's water layer is
+hidden, its positions built into a structure of their own right after it, and the water drawn
+over its pixels by its own pass. The F9 switch and the
 settings go through the runtime's own `bbport.ini` and menu.
 
 ## Credits
@@ -359,7 +394,9 @@ settings go through the runtime's own `bbport.ini` and menu.
   path. Their own credits (shadPS4 and others) are in the runtime's `docs/CREDITS.md`.
 - [bloodborne-pc-path-tracing](https://github.com/Joaovitor404silva/bloodborne-pc-path-tracing)
   by Joaovitor404silva: the path tracing design and look guide this follows, its slices 1 and 2,
-  and its alpha test, ported to Metal.
+  its alpha test, its lamps and flames, halos and water sheets, ported to Metal.
+- [bloodborne_path_tracing](https://github.com/BigYig/bloodborne_path_tracing) by BigYig: light
+  through leaves and its water's fog, ported to Metal.
 
 ## License
 
