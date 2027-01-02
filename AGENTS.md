@@ -40,7 +40,9 @@ changed resets `runtime/`'s sources and applies everything again.
 - A diagnostic written for one bug hunt (a log line, a debug switch, a probe) is removed once the
   bug is solved: no leftover diagnostics in the patch.
 - Every new setting goes into the README's settings table with its default.
-- Keep `README.md` short: lists of fixes and additions, and the settings table.
+- `README.md` explains each addition in detail: what it does, where it shows and its settings;
+  the recommended settings string setting by setting; the fixes with their cause; what is ported
+  from the references and what is open. Update it with every feature or fix.
 
 ## Making or changing a patch
 

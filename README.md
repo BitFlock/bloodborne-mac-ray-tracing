@@ -50,52 +50,162 @@ It is a patch for [bloodborne-runtime](https://github.com/bloodborne-native/bloo
 below, so it can be turned off on its own. `scripts/package.sh` builds the release app (see
 [Build](#build)).
 
+## The recommended settings, explained
+
+The string under [Install](#install) gives the game's own lighting with ray-traced shadows and
+reflections on top (kairess's settings unless marked *fork*):
+
+| Setting | Value | What it does |
+|---|---|---|
+| `BB_RT_LOOK` | 0 | The game's own lighting balance; ray tracing only shadows it and adds to it. 1 (default) is kairess's darker "real light" look, where the patch draws the lights itself |
+| `BB_RT_LIGHT_CLEAR` | 0.15 | Shadow rays stop this far (m) short of a light, so a lamp is not shadowed by its own glass and cage |
+| `BB_RT_LIGHT_SIZE_MIN` / `_MAX` | 0 / 0.01 | Each light's source radius (m), which makes its shadows soft; this small gives sharp, crisp lamp shadows |
+| `BB_RT_AMBIENT` | 0.1 | The share of the game's flat ambient light that is kept: low values let the ray-traced shadows read |
+| `BB_RT_AMBIENT_WARM` | 1 | *Fork.* The warm part of the game's baked ambient (the glow lamps bake into walls) is kept in full, only the cool part is lowered |
+| `BB_RT_DIR_FILL` | 0.1 | The share kept of the fill lights the game adds to its moon light |
+| `BB_RT_CHECKPOINT_GAIN` | 2 | *Fork.* The checkpoint lamp twice as bright as other lamps |
+| `BB_RT_FILL_LAMP_MIN` | 6 | *Fork.* Dim lamps and fires raised to this brightness, so they light their surroundings and cast shadows |
+| `BB_RT_EMITTER_FLICKER` | 2.5 | *Fork.* The game's own flame flicker, amplified |
+| `BB_RT_EMITTER_STEADY_FLICKER` / `BB_RT_EMITTER_SWAY` / `BB_RT_FIXED_SWAY` | 0.001 | *Fork.* No flicker added to flames the game keeps steady, and almost no sway: the shadows stay still |
+| `BB_RT_SHADOW_SCALE` | 2 | Shadows traced at half resolution (1: full, more costly) |
+| `BB_RT_GRADE` / `_TINT` / `_VIGNETTE` | 1.8 / 0.5 / 0.35 | A contrast curve that deepens the darks, a cool tint in them and darkened corners |
+| `BB_RT_AUTO_EXPOSURE` | 1 | The exposure follows the scene's brightness |
+| `BB_RT_REFLECT` | 1 | Ray-traced reflections on glossy surfaces, and the ray-traced water (off by default with `BB_RT_LOOK=0`) |
+| `BB_RT_FOG` | 1 | The moon's light shafts in the game's fog (see [Known limits](#known-limits)) |
+
 ## What this repository adds
 
-**Fixes**
+### Lamps and flames
 
-- Black screen at exactly 1920×1080 with Native AA, also in stock bloodborne-mac.
-- Hangs with `BB_RT_SHADOWS=0` and where the game draws a water mirror.
-- GPU resources freed or overwritten while the GPU still used them.
-- A torch held still could cast its shadows the wrong way.
+Most of the game's lamps are dim lights that barely reach past their own glass. Here they become
+the light sources they look like, with ray-traced shadows, following bloodborne-pc-path-tracing:
+
+- **Lamp detection and brightness** (`BB_RT_FILL_LAMP_MIN`). Flame-coloured lights are tracked
+  from frame to frame. A warm hue, the game's lamp light model or a flicker makes one an
+  emitter; lights within 2 m of a still emitter belong to its fixture. Emitters and their
+  fixture lights are raised to the floor's brightness, measured from the lamp's brightest level,
+  so a lamp the game fades out fades with it. Street and wall lanterns get their own factor
+  (`BB_RT_LANTERN_GAIN`).
+- **The checkpoint lamp** is found by its small cool glow next to a lamp light, remembered by its
+  world position for the session, and brightened on its own (`BB_RT_CHECKPOINT_GAIN`), its gain
+  fading in over a second (`BB_RT_CHECKPOINT_FADE`).
+- **Carried flames** (the hunter's torch, enemies' torches) are told apart by movement: a light
+  that moved over 0.5 m, or is within 1 m of one that did, counts as carried, and stays carried
+  while held still. They can be left out of the brightness floor (`BB_RT_RAISE_CARRIED=0`).
+- **Flames flicker and sway** (`BB_RT_FLAME_FX`): the game's own flicker amplified
+  (`BB_RT_EMITTER_FLICKER`), flicker added to flames the game keeps steady, a sway of the light's
+  position, big fires brighter (`BB_RT_EMITTER_BIG_GAIN`), and fire pits lifting their light out of
+  the pile so it is not shadowed by the logs (`BB_RT_FIRE_LIFT`).
+- **Lamp colour** (`BB_RT_LAMP_HUE`): lamp lights the game tints bluer than a flame take the
+  flame's hue at the same brightness.
+- **Lamps kept off screen** (`BB_RT_DIRECT_KEEP_OFF`): the game stops drawing a lamp's light when
+  it culls the lamp (often while it is still on screen or just behind the camera). A fixed lamp
+  stays lit and shadowed for 30 s after its last draw.
+- **Glow lamps** (`BB_RT_GLOW`): lamps whose lit glass the game draws without any light of its
+  own (post and sewer lamps) get a light, found from the glass the game draws.
+- **Lamp halos** (`BB_RT_HALO`): a soft glow in the air round each fixed flame, anchored on the lamp
+  glass the game draws and flickering with its light, drawn right after the game's lighting so
+  the glass comes over it.
+
+### Shadows
+
+- **Steady shadow edges:** the shadow history is clamped to the current frame's neighbourhood
+  (`BB_RT_SHADOW_CLAMP`), so moving shadows do not trail; the moon's soft-shadow sample and the
+  point each pixel aims at on a lamp stay fixed from frame to frame (`BB_RT_MOON_SEED_STATIC`,
+  `BB_RT_LIGHT_SEED_STATIC`), so soft edges are a still dither instead of boiling.
+- **The game's own normal** (`BB_RT_SHADOW_GNORMAL`): light shadows use the G-buffer's normal; the
+  normal rebuilt from depth turned at edges and dropped the light.
+- **Light through leaves** (`BB_RT_LEAF_THROUGH`, BigYig's `LeafTransmission`): a shadow ray passes
+  a leaf with a chance, so shadows under trees and bushes are lighter and dappled. Hair and capes
+  always block.
+- **Animated models:** distant ones are refitted every 2nd or 4th frame (`BB_RT_DYN_NEAR`,
+  `BB_RT_DYN_FAR`, about 1 ms less), except within 3 m of a carried flame (`BB_RT_DYN_FLAME`): a
+  torch-bearer's own arm casts its shadow from centimetres, and a stale pose showed.
+
+### The ray-traced scene
+
+bloodborne-pc-path-tracing's acceleration structure cache rules: each copy of a draw repeated in
+a frame gets its own structure (`BB_RT_OCCURRENCE_KEY`; animated models drawn twice were rebuilt
+in full every frame), periodic rebuilds are spread over frames (`BB_RT_REFIT_STAGGER`), a frame
+builds at most `BB_RT_REBUILD_BUDGET` triangles, and the cache has a memory cap (`BB_RT_BLAS_MB`).
+Static geometry out of view stays in the scene while the camera is within 40 m of where it was
+drawn (`BB_RT_KEEP_DIST`), so a wall behind the camera still casts its shadow.
+
+### Reflections
+
+Glossy surfaces (gloss 0.6 and up: wet stone, metal, polished wood) mirror the scene in place
+of the game's image-based shine. A reflection ray takes its light from the last frame's picture
+where what it hits was on screen, and lights the hit itself otherwise. Rays pass the cutouts of
+alpha-tested surfaces such as leaves and fences (`BB_RT_REFLECT_ALPHA`).
+
+### Water
+
+The game draws its larger water (the sea of the Fishing Hamlet, the sewer channels, flooded
+streets) after its lighting, as a layer of its own with a cheap planar reflection. Here it is ray
+traced, following bloodborne-pc-path-tracing's water sheets (`BB_RT_WATER_SHEET`):
+
+- **How:** the game's water layer is still drawn, but hidden: its vertex shader stores its
+  positions. Right after it, they are built into an acceleration structure of their own, and a
+  pass finds the water in each pixel with a camera ray and draws it over the picture. Since this
+  uses the same frame's positions, the water does not lag or tilt while the camera turns, and
+  it reaches open sea out to the horizon.
+- **The mirror:** a reflection ray from the water surface, with Fresnel (F0 0.2): strong looking
+  across the water, weak looking down. The lamps are mirrored as soft flames and their halos
+  (their flames are sprites, invisible to rays).
+- **What lies under it:** the ground shows through, fading out over 1 m of depth
+  (`BB_RT_WATER_MURK`), and waves with the surface (refraction, `BB_RT_WATER_REFRACT`). Blood under
+  the water keeps its colour, with no mirror over it. Where the ground no longer shows, the water
+  has a faint colour of its own (`BB_RT_WATER_SCATTER`).
+- **The surface:** five layers of moving noise from 1.6 m to 0.16 m make the waves
+  (`BB_RT_WATER_RIPPLE`, `BB_RT_WATER_WAVES`); they fade out in the distance where they would
+  shimmer.
+- **Fog:** the game's distance and height fog is put over the water (BigYig's formula), as the game
+  draws its water after its fog. The far water fades into the mist.
+- **Debug views:** `BB_RT_WATER_DEBUG=1` paints the water blue and blood under it red, `2` the
+  surface's tilt, `3` where each reflection's light comes from.
+
+### Fog
+
+kairess's moon shafts in the game's fog, with bloodborne-pc-path-tracing's march fixes: march
+offsets on a golden-ratio sequence instead of white noise (`BB_RT_FOG_STRATIFIED`), the history
+taken from the best-matching neighbour across a depth edge (`BB_RT_FOG_HISTORY_NEAR`), and a sky
+pixel taking the light set of the geometry below it (`BB_RT_FOG_SKY_SET`).
+
+### Presets and outputs
+
+Lower MetalFX presets and outputs other than 1920×1080 (1440p, 4K) run all of the ray tracing
+with **Advanced › Live resolution changes** on: shadows, lamp light, halos, reflections, water, fog
+shafts, auto exposure, the grade and the MetalFX denoiser (`BB_RT_DENOISE=1`), which then also
+upscales. At those outputs the denoiser works on the game's tonemapped frame, turned back into
+linear light first.
+
+### Logs
+
+The game's log (`~/Library/Application Support/bloodborne_mac/logs/last.log`) times each ray
+tracing pass separately, reports frame pacing and each feature's activity every 300 frames,
+and writes a `slow at` line for each stretch under 20 FPS.
+
+### Fixes
+
+- Black screen at exactly 1920×1080 with Native AA, also in stock bloodborne-mac: the upscaler's
+  scene colour had no storage usage.
+- Hangs with `BB_RT_SHADOWS=0` and where the game draws a water mirror; GPU resources freed or
+  overwritten while the GPU still used them (replaced objects are now kept 16 frames, 8 frames
+  in flight).
+- A torch held still could cast its shadows the wrong way (it stopped counting as carried).
 - Shadows of alpha-tested objects (grass, lamp cages, cloth) blinked on and off: a draw whose
-  textures were bound from the memoized set lost its alpha texture for that frame and left the
-  light shadows. With `BB_RT_LOOK=0` the light shadows also use the G-buffer normal, as
-  `BB_RT_LOOK=1` does: the normal rebuilt from depth flipped at edges and dropped the light.
+  textures were bound from the memoized set lost its alpha texture for that frame.
+- Lower presets were black or lost the lamp light and shadows; stones looked faceted when the
+  light's normal was of another size.
 - Reflections were black: the light pass never set their brightness clamp (0), so glossy
-  surfaces only lost the game's own shine. They now mirror the scene.
+  surfaces only lost the game's own shine.
 - Reflections stopped for long stretches, and the light turned faceted: a water mirror's
   half-size light pass took the light's normal away, and a check refused the normal whenever
   the game had drawn it into its first G-buffer target.
 - What surfaces and the water mirrored got the grade (`BB_RT_GRADE`) twice: the image they take
   it from was stored after the grade.
 
-**Additions**
-
-- Dim lamps, lanterns and fires become real light sources with shadows, as with
-  bloodborne-pc-path-tracing's `LampFloor`.
-- Flames flicker and sway, big fires are brighter and fire pits lift their light out of the
-  pile, as in bloodborne-pc-path-tracing.
-- Separate brightness for lanterns and for the checkpoint lamp.
-- The game's forward water (the sea of the Fishing Hamlet, the sewers: its water layer, pixel
-  shader `e3021062`) is ray traced, as bloodborne-pc-path-tracing's water sheets: a mirror of the
-  scene with the lamps' flames and halos in it, the ground through the shallows, blood under the
-  water kept, the water's own colour and the game's fog over it. What lies under the water waves
-  (refraction), the waves are moving noise, and the water is drawn right after the game's layer
-  from that frame's positions, over open sea too.
-- Distant animated models are refitted less often (about 1 ms less BLAS time).
-- The log times GI, fog, reflections and the rest separately, reports frame pacing every 300
-  frames, and writes a `slow at` line for each stretch under 20 FPS. Log lines are written in
-  one piece (no more hitch at each stats print).
-- bloodborne-pc-path-tracing's BLAS cache rules: one BLAS per copy of a repeated draw (animated
-  models drawn twice a frame were rebuilt in full every frame), staggered rebuilds, a rebuild
-  budget per frame and a memory cap.
-- Cheaper `BB_RT_LOOK=1`, with bloodborne-pc-path-tracing's measured defaults: traced reflections
-  from gloss 0.6 up (`BB_RT_REFLECT_MIN_GLOSS`, was 0.45) and 4 steps per fog march
-  (`BB_RT_FOG_STEPS`, `BB_RT_FOG_LAMP_STEPS`, `BB_RT_MOON_HAZE_STEPS`, `BB_RT_WINDOW_HAZE_STEPS`,
-  were 12, 6, 12, 8).
-
-**Settings**
+### All settings this fork adds
 
 | Variable | Default | Effect |
 |---|---|---|
